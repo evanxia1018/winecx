@@ -1155,6 +1155,8 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
 #endif
 
+    /* SDL_QUIT does not stop winedevice; keep the existing signal handlers. */
+    pSDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
     {
         ERR("could not init SDL: %s\n", pSDL_GetError());
