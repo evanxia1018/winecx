@@ -383,6 +383,20 @@ static void setup_options(void)
     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
         retina_enabled = IS_OPTION_TRUE(buffer[0]);
 
+    /* Retina mode doubles every coordinate on all displays, so it only suits a HiDPI
+       main display. On a 1x main display (e.g. a 1080p TV) windows shrink and blur,
+       and fullscreen games render at twice the display's resolution. */
+    if (retina_enabled)
+    {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
+        if (mode)
+        {
+            if (CGDisplayModeGetPixelWidth(mode) <= CGDisplayModeGetWidth(mode))
+                retina_enabled = false;
+            CGDisplayModeRelease(mode);
+        }
+    }
+
     retina_on = retina_enabled;
 
     if (appkey) NtClose(appkey);
