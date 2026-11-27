@@ -933,6 +933,26 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 }
             }
 
+            /* Drop MTL_HUD_ENABLED (Apple's Metal Performance HUD) for the images
+               listed in WINE_METAL_HUD_EXCLUDE (comma-separated exe names), e.g. a
+               launcher's own UI, while games keep it. Setting it later in the new
+               process is too late for Metal to pick it up. */
+            {
+                const char *exclude = getenv( "WINE_METAL_HUD_EXCLUDE" );
+                const char *name = image_path_name_a ? image_path_name_a : "", *p, *end;
+                size_t len;
+
+                if ((p = strrchr( name, '\\' ))) name = p + 1;
+                if ((p = strrchr( name, '/' ))) name = p + 1;
+                len = strlen( name );
+                for (p = exclude; p && *p && len && getenv( "MTL_HUD_ENABLED" ); p = end ? end + 1 : NULL)
+                {
+                    end = strchr( p, ',' );
+                    if ((size_t)((end ? end : p + strlen( p )) - p) == len && !strncasecmp( p, name, len ))
+                        unsetenv( "MTL_HUD_ENABLED" );
+                }
+            }
+
             exec_wineloader( argv, socketfd, pe_info, image_path_name_a );
             _exit(1);
         }
