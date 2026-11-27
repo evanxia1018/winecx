@@ -984,8 +984,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             BOOL active = [NSApp isActive];
 
+            // Capturing every display blanks the other screens and blocks system
+            // gestures while the game runs. CGDisplaySetDisplayMode doesn't need
+            // it, and its change reverts when the process exits.
             if ([originalDisplayModes count] || displaysCapturedForFullscreen ||
-                !active || CGCaptureAllDisplays() == CGDisplayNoErr)
+                !active || !capture_displays_for_mode_change ||
+                CGCaptureAllDisplays() == CGDisplayNoErr)
             {
                 if (active)
                 {

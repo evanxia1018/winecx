@@ -129,6 +129,7 @@ struct macdrv_query;
 /* main */
 extern int topmost_float_inactive;
 extern bool capture_displays_for_fullscreen;
+extern bool capture_displays_for_mode_change;
 /* CrossOver Hack 10912: Mac Edit menu */
 extern int mac_edit_menu;
 extern bool left_option_is_alt;
