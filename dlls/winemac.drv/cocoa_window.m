@@ -1119,6 +1119,16 @@ static inline BOOL stage_manager_enabled(void)
     - (NSInteger) minimumLevelForActive:(BOOL)active
     {
         NSInteger level;
+        /* WINEMAC_FULLSCREEN_ABOVE_MENUBAR=1: keep fullscreen windows above the menu bar
+           and Dock even while the app is inactive (e.g. a game launched in the background
+           onto a dedicated display). */
+        static int fullscreen_above_menubar = -1;
+
+        if (fullscreen_above_menubar < 0)
+        {
+            const char *value = getenv("WINEMAC_FULLSCREEN_ABOVE_MENUBAR");
+            fullscreen_above_menubar = value && value[0] == '1';
+        }
 
         if (self.floating && (active || topmost_float_inactive == TOPMOST_FLOAT_INACTIVE_ALL ||
                               (topmost_float_inactive == TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN && !fullscreen)))
@@ -1126,7 +1136,7 @@ static inline BOOL stage_manager_enabled(void)
         else
             level = NSNormalWindowLevel;
 
-        if (active)
+        if (active || (fullscreen && fullscreen_above_menubar))
         {
             BOOL captured;
 
