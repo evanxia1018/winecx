@@ -991,9 +991,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 !active || !capture_displays_for_mode_change ||
                 CGCaptureAllDisplays() == CGDisplayNoErr)
             {
-                if (active)
+                // A background process only records the mode, applied once it becomes
+                // active, so that it doesn't capture the displays. Without capturing,
+                // switch right away: games ask for a mode before macOS activates them,
+                // then size their window for it, and a deferred switch leaves the
+                // window at the old size (cropped picture, offset mouse).
+                if (active || !capture_displays_for_mode_change)
                 {
-                    // If we get here, we have the displays captured.  If we don't
+                    // If we get here, the displays are captured (unless
+                    // CaptureDisplaysForModeChange is off).  If we don't
                     // know the original mode of the display, the current mode must
                     // be the original.  We should re-query the current mode since
                     // another process could have changed it between when we last
