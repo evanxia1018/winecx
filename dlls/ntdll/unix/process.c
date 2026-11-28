@@ -837,6 +837,25 @@ static BOOL is_unix_console_handle( HANDLE handle )
 
 
 /***********************************************************************
+ *           exe_name_in_list
+ *
+ * Whether name is in a comma-separated list of exe names (case-insensitive).
+ */
+static BOOL exe_name_in_list( const char *list, const char *name )
+{
+    size_t len = strlen( name );
+    const char *p, *end;
+
+    for (p = list; p && *p && len; p = end ? end + 1 : NULL)
+    {
+        end = strchr( p, ',' );
+        if ((size_t)((end ? end : p + strlen( p )) - p) == len && !strncasecmp( p, name, len )) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           spawn_process
  */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
@@ -933,23 +952,33 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 }
             }
 
-            /* Drop MTL_HUD_ENABLED (Apple's Metal Performance HUD) for the images
-               listed in WINE_METAL_HUD_EXCLUDE (comma-separated exe names), e.g. a
-               launcher's own UI, while games keep it. Setting it later in the new
-               process is too late for Metal to pick it up. */
+            /* Per-image environment, chosen by exe name (comma-separated lists),
+               because some settings only take effect if present at startup. */
             {
-                const char *exclude = getenv( "WINE_METAL_HUD_EXCLUDE" );
-                const char *name = image_path_name_a ? image_path_name_a : "", *p, *end;
-                size_t len;
+                const char *name = image_path_name_a ? image_path_name_a : "", *p;
+                const char *d3dmetal_dir = getenv( "WINE_D3DMETAL_DIR" );
 
                 if ((p = strrchr( name, '\\' ))) name = p + 1;
                 if ((p = strrchr( name, '/' ))) name = p + 1;
-                len = strlen( name );
-                for (p = exclude; p && *p && len && getenv( "MTL_HUD_ENABLED" ); p = end ? end + 1 : NULL)
+
+                /* WINE_METAL_HUD_EXCLUDE: drop MTL_HUD_ENABLED (Apple's Metal Performance
+                   HUD), e.g. for a launcher's own UI, while games keep it. Setting it later
+                   in the new process is too late for Metal to pick it up. */
+                if (getenv( "MTL_HUD_ENABLED" ) && exe_name_in_list( getenv( "WINE_METAL_HUD_EXCLUDE" ), name ))
+                    unsetenv( "MTL_HUD_ENABLED" );
+
+                /* WINE_D3DMETAL_EXES: run these with Apple's D3DMetal (Direct3D 12) from
+                   WINE_D3DMETAL_DIR, whose DLLs are then found before Wine's own. Other
+                   processes keep the default d3d11/dxgi (e.g. DXMT). */
+                if (d3dmetal_dir && *d3dmetal_dir && exe_name_in_list( getenv( "WINE_D3DMETAL_EXES" ), name ))
                 {
-                    end = strchr( p, ',' );
-                    if ((size_t)((end ? end : p + strlen( p )) - p) == len && !strncasecmp( p, name, len ))
-                        unsetenv( "MTL_HUD_ENABLED" );
+                    const char *prepend = getenv( "WINEDLLPATH_PREPEND" );
+                    char *value;
+
+                    if (asprintf( &value, "%s%s%s", d3dmetal_dir, prepend ? ":" : "", prepend ? prepend : "" ) >= 0)
+                        setenv( "WINEDLLPATH_PREPEND", value, 1 );
+                    if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
+                        setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
                 }
             }
 
