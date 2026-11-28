@@ -249,26 +249,34 @@ CFArrayRef create_app_icon_images(void)
 {
     struct dispatch_callback_params params = {.callback = app_icon_callback};
     CFMutableArrayRef images = NULL;
-    struct app_icon_entry *entries;
+    struct app_icon_entry *entries, *result;
     ULONG ret_len;
     unsigned count;
     int i;
 
     TRACE("()\n");
 
-    if (KeUserDispatchCallback(&params, sizeof(params), (void**)&entries, &ret_len) ||
-        (ret_len % sizeof(*entries)))
+    if (KeUserDispatchCallback(&params, sizeof(params), (void**)&result, &ret_len) ||
+        (ret_len % sizeof(*result)))
     {
         WARN("incorrect callback result\n");
         return NULL;
     }
-    count = ret_len / sizeof(*entries);
-    if (!count || !entries) return NULL;
+    count = ret_len / sizeof(*result);
+    if (!count || !result) return NULL;
+
+    /* The result lives on the callback's user-mode stack, which is free again
+     * once the callback has returned, and the calls below can reuse it (seen
+     * with The Witcher 3: entries from the sixth on came back as garbage, and
+     * converting one crashed). Copy it before doing anything else. */
+    if (!(entries = malloc(ret_len))) return NULL;
+    memcpy(entries, result, ret_len);
 
     images = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
     if (!images)
     {
         WARN("failed to create images array\n");
+        free(entries);
         return NULL;
     }
 
@@ -277,7 +285,12 @@ CFArrayRef create_app_icon_images(void)
         struct app_icon_entry *icon = &entries[i];
         CGImageRef cgimage = NULL;
         HICON handle = UlongToHandle(icon->icon);
-        cgimage = create_cgimage_from_icon(handle, icon->width, icon->height);
+
+        if (!handle) continue;
+        if (icon->width && icon->width <= 1024 && icon->height && icon->height <= 1024)
+            cgimage = create_cgimage_from_icon(handle, icon->width, icon->height);
+        else
+            WARN("skipping icon %p with bad size %ux%u\n", handle, icon->width, icon->height);
         NtUserDestroyCursor(handle, 0);
 
         if (cgimage)
@@ -286,6 +299,7 @@ CFArrayRef create_app_icon_images(void)
             CGImageRelease(cgimage);
         }
     }
+    free(entries);
 
     if (images && !CFArrayGetCount(images))
     {
