@@ -980,6 +980,25 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                     if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
                         setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
                 }
+
+                /* WINE_EXE_ENV: more variables for some exes only, as
+                   "a.exe:VAR=value VAR2=value;b.exe,c.exe:VAR=value", e.g. a frame rate
+                   limit for one game that others shouldn't get. */
+                if ((p = getenv( "WINE_EXE_ENV" )) && *p)
+                {
+                    char *spec = strdup( p ), *entry, *var, *colon, *save1, *save2;
+
+                    for (entry = spec ? strtok_r( spec, ";", &save1 ) : NULL; entry;
+                         entry = strtok_r( NULL, ";", &save1 ))
+                    {
+                        if (!(colon = strchr( entry, ':' ))) continue;
+                        *colon = 0;
+                        if (!exe_name_in_list( entry, name )) continue;
+                        for (var = strtok_r( colon + 1, " ", &save2 ); var; var = strtok_r( NULL, " ", &save2 ))
+                            if (strchr( var, '=' )) putenv( strdup( var ) );
+                    }
+                    free( spec );
+                }
             }
 
             exec_wineloader( argv, socketfd, pe_info, image_path_name_a );
