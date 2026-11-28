@@ -924,6 +924,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return ret;
     }
 
+    // See macdrv_restore_desktop_display_mode().
+    - (void) restoreDesktopDisplayMode
+    {
+        if (![originalDisplayModes count] && ![latentDisplayModes count])
+            return;
+
+        CGRestorePermanentDisplayConfiguration();
+        if (!displaysCapturedForFullscreen)
+            CGReleaseAllDisplays();
+        [originalDisplayModes removeAllObjects];
+        [latentDisplayModes removeAllObjects];
+    }
+
     - (BOOL) setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
     {
         BOOL ret = FALSE;
@@ -2753,6 +2766,26 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
     });
 
     return ret;
+}
+
+/***********************************************************************
+ *              macdrv_restore_desktop_display_mode
+ *
+ * Put back the user's own display configuration if this process changed it.
+ * macOS reverts a process's mode changes when it exits, so a process that
+ * changed nothing (explorer.exe restoring after a game exited) leaves the
+ * displays alone: they are back already, or another running game changed
+ * them. Switching them anyway through setMode:forDisplay: made explorer.exe a
+ * foreground app, leaving a blank Dock icon for the rest of the session.
+ */
+int macdrv_restore_desktop_display_mode(void)
+{
+    OnMainThread(^{
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        [controller restoreDesktopDisplayMode];
+    });
+
+    return TRUE;
 }
 
 /***********************************************************************

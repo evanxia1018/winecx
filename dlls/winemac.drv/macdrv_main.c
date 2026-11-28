@@ -41,6 +41,7 @@ int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
 bool capture_displays_for_fullscreen = false;
 bool capture_displays_for_mode_change = false;
 bool keep_desktop_refresh_rate = true;
+unsigned int game_resolution_width, game_resolution_height;
 bool allow_vsync = true;
 bool allow_set_gamma = true;
 /* CrossOver Hack 10912: Mac Edit menu */
@@ -322,6 +323,18 @@ static void setup_options(void)
 
     if (!get_config_key(hkey, appkey, "KeepDesktopRefreshRate", buffer, sizeof(buffer)))
         keep_desktop_refresh_rate = IS_OPTION_TRUE(buffer[0]);
+
+    /* "WxH" (e.g. 1920x1080), or empty for off; see switch_to_game_resolution() */
+    if (!get_config_key(hkey, appkey, "GameResolution", buffer, sizeof(buffer)))
+    {
+        WCHAR *end;
+        unsigned int width = wcstoul(buffer, &end, 10), height = 0;
+
+        if (width && (*end == 'x' || *end == 'X'))
+            height = wcstoul(end + 1, &end, 10);
+        game_resolution_width = height ? width : 0;
+        game_resolution_height = height;
+    }
 
     if (!get_config_key(hkey, appkey, "AllowVerticalSync", buffer, sizeof(buffer)))
         allow_vsync = IS_OPTION_TRUE(buffer[0]);

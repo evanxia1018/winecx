@@ -80,6 +80,7 @@
 
 extern bool allow_vsync;
 extern bool keep_desktop_refresh_rate;
+extern unsigned int game_resolution_width, game_resolution_height;
 extern bool allow_set_gamma;
 extern bool allow_software_rendering;
 

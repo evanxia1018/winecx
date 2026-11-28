@@ -842,6 +842,20 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
 
+        /* The desktop's own mode, e.g. explorer.exe restoring it after a game that
+         * changed it exited: see macdrv_restore_desktop_display_mode(). With
+         * KeepDesktopRefreshRate any rate asked for at the desktop's size means it. */
+        if (desc && mode->dmPelsWidth == desc->width * (retina_enabled ? 2 : 1) &&
+            mode->dmPelsHeight == desc->height * (retina_enabled ? 2 : 1) &&
+            (mode->dmDisplayFrequency <= 1 || mode->dmDisplayFrequency == (DWORD)desc->refresh ||
+             keep_desktop_refresh_rate))
+        {
+            TRACE("restoring the desktop's display mode\n");
+            macdrv_restore_desktop_display_mode();
+            mode->dmDisplayFrequency = desc->refresh;
+            continue;
+        }
+
         /* Games set their own refresh rate in exclusive fullscreen (The Witcher 3
          * switched a 120 Hz TV to 144 Hz). With KeepDesktopRefreshRate, the
          * user's desktop rate is kept whenever the requested size has it; the
@@ -1115,6 +1129,74 @@ void macdrv_displays_changed(const macdrv_event *event)
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
 }
 
+/* Whether Steam started this process for a game: Steam puts SteamGameId in the
+ * (Windows) environment of the games it starts and their children, not in its
+ * own processes'. */
+static BOOL is_steam_game_process(void)
+{
+    static const WCHAR steamgameidW[] = {'S','t','e','a','m','G','a','m','e','I','d','='};
+    const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters->Environment;
+
+    for (; env && *env; env += wcslen(env) + 1)
+        if (!wcsnicmp(env, steamgameidW, ARRAY_SIZE(steamgameidW)) && env[ARRAY_SIZE(steamgameidW)])
+            return TRUE;
+    return FALSE;
+}
+
+/* GameResolution: games see the main display at this size and default to it,
+ * e.g. 1080p on a 4K TV whose desktop looks like 2560x1440. Before a game process
+ * first enumerates the displays, switch the main display to the mode of that
+ * size Windows apps get from ChangeDisplaySettings (so a game asking for it again
+ * changes nothing), preferring the current refresh rate. The switch is made with
+ * CGDisplaySetDisplayMode, so macOS reverts it when the game exits. */
+static void switch_to_game_resolution(void)
+{
+    static LONG checked;
+    CGDirectDisplayID display = CGMainDisplayID();
+    CGDisplayModeRef current, mode, best = NULL;
+    CFArrayRef modes;
+    double refresh, diff;
+    CFIndex i;
+
+    if (!game_resolution_width || InterlockedExchange(&checked, 1) || !is_steam_game_process())
+        return;
+    if (!(current = CGDisplayCopyDisplayMode(display)))
+        return;
+    if (CGDisplayModeGetWidth(current) == game_resolution_width &&
+        CGDisplayModeGetHeight(current) == game_resolution_height)
+    {
+        CGDisplayModeRelease(current);
+        return;
+    }
+    refresh = CGDisplayModeGetRefreshRate(current);
+
+    modes = copy_display_modes(display, FALSE);
+    for (i = 0; modes && i < CFArrayGetCount(modes); i++)
+    {
+        mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetWidth(mode) != game_resolution_width ||
+            CGDisplayModeGetHeight(mode) != game_resolution_height ||
+            display_mode_bits_per_pixel(mode) != display_mode_bits_per_pixel(current))
+            continue;
+        diff = CGDisplayModeGetRefreshRate(mode) - refresh;
+        if (!best || (diff > -0.5 && diff < 0.5)) best = mode;
+        if (diff > -0.5 && diff < 0.5) break;
+    }
+
+    if (!best)
+        WARN("no %ux%u mode for GameResolution\n", game_resolution_width, game_resolution_height);
+    else
+    {
+        TRACE("switching to %zux%zu (%zux%zu pixels) @%.2f Hz for a game\n", CGDisplayModeGetWidth(best),
+              CGDisplayModeGetHeight(best), CGDisplayModeGetPixelWidth(best),
+              CGDisplayModeGetPixelHeight(best), CGDisplayModeGetRefreshRate(best));
+        if (!macdrv_set_display_mode(display, best))
+            WARN("failed to switch to the game resolution\n");
+    }
+    if (modes) CFRelease(modes);
+    CGDisplayModeRelease(current);
+}
+
 UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
 {
     struct macdrv_adapter *adapters, *adapter;
@@ -1122,6 +1204,8 @@ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager
     struct macdrv_gpu *gpus, *gpu;
     INT gpu_count, adapter_count, monitor_count, mode_count;
     DEVMODEW *modes;
+
+    switch_to_game_resolution();
 
     /* Initialize GPUs */
     if (macdrv_get_gpus(&gpus, &gpu_count))

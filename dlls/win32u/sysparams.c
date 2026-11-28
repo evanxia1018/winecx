@@ -2894,6 +2894,8 @@ static BOOL lock_display_devices( BOOL force )
 {
     static const WCHAR wine_service_station_name[] =
         {'_','_','w','i','n','e','s','e','r','v','i','c','e','_','w','i','n','s','t','a','t','i','o','n',0};
+    static const WCHAR steamgameidW[] = {'S','t','e','a','m','G','a','m','e','I','d','='};
+    static BOOL first_lock = TRUE;
     struct device_manager_ctx ctx =
     {
         .opengl_gpus = LIST_INIT(ctx.opengl_gpus),
@@ -2907,6 +2909,21 @@ static BOOL lock_display_devices( BOOL force )
     init_display_driver(); /* make sure to load the driver before anything else */
 
     pthread_mutex_lock( &display_lock );
+
+    /* A display driver may switch the display mode for a game the first time the
+     * game asks for the displays (winemac's GameResolution). So in processes Steam
+     * started for a game (SteamGameId in the environment), ask the driver once
+     * instead of reading the registry cache, which may still describe the
+     * desktop's mode. */
+    if (first_lock)
+    {
+        const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters->Environment;
+
+        first_lock = FALSE;
+        for (; env && *env; env += wcslen( env ) + 1)
+            if (!wcsnicmp( env, steamgameidW, ARRAY_SIZE(steamgameidW) ) && env[ARRAY_SIZE(steamgameidW)])
+                force = TRUE;
+    }
 
     serial = get_monitor_update_serial();
     if (!force && monitor_update_serial >= serial) return TRUE;
