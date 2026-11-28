@@ -856,6 +856,29 @@ static BOOL exe_name_in_list( const char *list, const char *name )
 
 
 /***********************************************************************
+ *           apply_exe_env
+ *
+ * Applies the entries of spec that name this exe ("a.exe,b.exe:VAR=value
+ * VAR2=value"), entries separated by any of seps; blank entries and entries
+ * starting with '#' are skipped. Modifies spec.
+ */
+static void apply_exe_env( char *spec, const char *seps, const char *name )
+{
+    char *entry, *var, *colon, *save1, *save2;
+
+    for (entry = strtok_r( spec, seps, &save1 ); entry; entry = strtok_r( NULL, seps, &save1 ))
+    {
+        while (*entry == ' ' || *entry == '\t') entry++;
+        if (*entry == '#' || !(colon = strchr( entry, ':' ))) continue;
+        *colon = 0;
+        if (!exe_name_in_list( entry, name )) continue;
+        for (var = strtok_r( colon + 1, " \t", &save2 ); var; var = strtok_r( NULL, " \t", &save2 ))
+            if (strchr( var, '=' )) putenv( strdup( var ) );
+    }
+}
+
+
+/***********************************************************************
  *           spawn_process
  */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
@@ -986,18 +1009,33 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                    limit for one game that others shouldn't get. */
                 if ((p = getenv( "WINE_EXE_ENV" )) && *p)
                 {
-                    char *spec = strdup( p ), *entry, *var, *colon, *save1, *save2;
+                    char *spec = strdup( p );
 
-                    for (entry = spec ? strtok_r( spec, ";", &save1 ) : NULL; entry;
-                         entry = strtok_r( NULL, ";", &save1 ))
-                    {
-                        if (!(colon = strchr( entry, ':' ))) continue;
-                        *colon = 0;
-                        if (!exe_name_in_list( entry, name )) continue;
-                        for (var = strtok_r( colon + 1, " ", &save2 ); var; var = strtok_r( NULL, " ", &save2 ))
-                            if (strchr( var, '=' )) putenv( strdup( var ) );
-                    }
+                    if (spec) apply_exe_env( spec, ";", name );
                     free( spec );
+                }
+
+                /* WINE_EXE_ENV_FILE: a file with the same entries, one per line ('#'
+                   starts a comment), applied after WINE_EXE_ENV. It is read whenever a
+                   process starts, so a game's variables can change between two of its
+                   starts without restarting its launcher (e.g. Steam). */
+                if ((p = getenv( "WINE_EXE_ENV_FILE" )) && *p)
+                {
+                    int fd = open( p, O_RDONLY );
+
+                    if (fd != -1)
+                    {
+                        char *buf = malloc( 65536 );
+                        ssize_t len = buf ? read( fd, buf, 65535 ) : -1;
+
+                        if (len > 0)
+                        {
+                            buf[len] = 0;
+                            apply_exe_env( buf, "\r\n", name );
+                        }
+                        free( buf );
+                        close( fd );
+                    }
                 }
             }
 
