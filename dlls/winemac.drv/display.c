@@ -772,6 +772,26 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
     return best_display_mode;
 }
 
+/* The rate the user runs the desktop at: the display's current rate while it
+ * still has the desktop size (so a change made in System Settings while Wine
+ * runs is honored), else the rate recorded before any mode change. */
+static DWORD desktop_refresh_rate(CGDirectDisplayID display_id, const struct display_mode_descriptor *desc)
+{
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display_id);
+    double refresh = desc ? desc->refresh : 0;
+
+    if (current)
+    {
+        if (!desc || (CGDisplayModeGetWidth(current) == desc->width &&
+                      CGDisplayModeGetHeight(current) == desc->height &&
+                      CGDisplayModeGetPixelWidth(current) == desc->pixel_width &&
+                      CGDisplayModeGetPixelHeight(current) == desc->pixel_height))
+            refresh = CGDisplayModeGetRefreshRate(current);
+        CGDisplayModeRelease(current);
+    }
+    return refresh;
+}
+
 /***********************************************************************
  *              ChangeDisplaySettings  (MACDRV.@)
  *
@@ -784,6 +804,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     CFArrayRef display_modes;
     struct display_mode_descriptor *desc;
     CGDisplayModeRef best_display_mode;
+    DWORD desktop_refresh;
 
     TRACE("%p %s %p 0x%08x %p\n", displays, debugstr_w(primary_name), hwnd, flags, lpvoid);
 
@@ -797,6 +818,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     bpp = get_default_bpp();
 
     desc = create_original_display_mode_descriptor(CGMainDisplayID());
+    desktop_refresh = keep_desktop_refresh_rate ? desktop_refresh_rate(CGMainDisplayID(), desc) : 0;
 
     for (mode = displays; mode->dmSize && !ret; mode = NEXT_DEVMODEW(mode))
     {
@@ -820,7 +842,25 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
 
-        if (!(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
+        /* Games set their own refresh rate in exclusive fullscreen (The Witcher 3
+         * switched a 120 Hz TV to 144 Hz). With KeepDesktopRefreshRate, the
+         * user's desktop rate is kept whenever the requested size has it; the
+         * DEVMODE is updated so Windows sees the rate actually in use. */
+        best_display_mode = NULL;
+        if (desktop_refresh && mode->dmDisplayFrequency != desktop_refresh)
+        {
+            DEVMODEW keep = *mode;
+
+            keep.dmDisplayFrequency = desktop_refresh;
+            if ((best_display_mode = find_best_display_mode(&keep, display_modes, bpp, desc)))
+            {
+                TRACE("keeping the desktop refresh rate %u Hz instead of %u Hz\n",
+                      keep.dmDisplayFrequency, mode->dmDisplayFrequency);
+                mode->dmDisplayFrequency = keep.dmDisplayFrequency;
+            }
+        }
+
+        if (!best_display_mode && !(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
         {
             ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
                 bpp, mode->dmDisplayFrequency);
