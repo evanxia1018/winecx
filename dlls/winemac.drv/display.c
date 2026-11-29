@@ -772,6 +772,9 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
     return best_display_mode;
 }
 
+/* The unscaled mode switch_to_game_resolution() put this game process on, if any. */
+static CGDisplayModeRef game_display_mode;
+
 /* The rate the user runs the desktop at: the display's current rate while it
  * still has the desktop size (so a change made in System Settings while Wine
  * runs is honored), else the rate recorded before any mode change. */
@@ -841,6 +844,24 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
         TRACE(" %sstretched", mode->dmDisplayFixedOutput == DMDFO_STRETCH ? "" : "un");
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
+
+        /* GameResolution put this game on an unscaled mode (see
+         * switch_to_game_resolution()). A request for its size keeps that mode:
+         * when the desktop has the same size but is scaled (looks like 1920x1080
+         * on a 4K TV, 3840x2160 pixels), restoring the desktop's mode below would
+         * have macOS scale every frame of the game. */
+        if (game_display_mode &&
+            mode->dmPelsWidth == CGDisplayModeGetWidth(game_display_mode) &&
+            mode->dmPelsHeight == CGDisplayModeGetHeight(game_display_mode) &&
+            (mode->dmDisplayFrequency <= 1 || keep_desktop_refresh_rate ||
+             mode->dmDisplayFrequency == (DWORD)CGDisplayModeGetRefreshRate(game_display_mode)))
+        {
+            TRACE("keeping the game resolution's unscaled mode\n");
+            if (!macdrv_set_display_mode(CGMainDisplayID(), game_display_mode))
+                ret = DISP_CHANGE_FAILED;
+            mode->dmDisplayFrequency = CGDisplayModeGetRefreshRate(game_display_mode);
+            continue;
+        }
 
         /* The desktop's own mode, e.g. explorer.exe restoring it after a game that
          * changed it exited: see macdrv_restore_desktop_display_mode(). With
@@ -1145,15 +1166,21 @@ static BOOL is_steam_game_process(void)
 
 /* GameResolution: games see the main display at this size and default to it,
  * e.g. 1080p on a 4K TV whose desktop looks like 2560x1440. Before a game process
- * first enumerates the displays, switch the main display to the mode of that
- * size Windows apps get from ChangeDisplaySettings (so a game asking for it again
- * changes nothing), preferring the current refresh rate. The switch is made with
+ * first enumerates the displays, switch the main display to the unscaled mode
+ * (one pixel per point) of that size, preferring the current refresh rate.
+ * Scaled modes are skipped even when the desktop itself is one of that size: a
+ * desktop that looks like 1920x1080 on a 4K TV has 3840x2160 pixels, and a game
+ * on it renders 1920x1080 that macOS then scales up for every frame (measured
+ * with Black Myth: Wukong: same GPU time per frame either way, but the TV gets
+ * a scaled 4K picture instead of the game's own 1080p). macdrv_ChangeDisplaySettings()
+ * keeps the mode when the game asks for that size. The switch is made with
  * CGDisplaySetDisplayMode, so macOS reverts it when the game exits. */
 static void switch_to_game_resolution(void)
 {
     static LONG checked;
     CGDirectDisplayID display = CGMainDisplayID();
     CGDisplayModeRef current, mode, best = NULL;
+    CFDictionaryRef options;
     CFArrayRef modes;
     double refresh, diff;
     CFIndex i;
@@ -1163,19 +1190,30 @@ static void switch_to_game_resolution(void)
     if (!(current = CGDisplayCopyDisplayMode(display)))
         return;
     if (CGDisplayModeGetWidth(current) == game_resolution_width &&
-        CGDisplayModeGetHeight(current) == game_resolution_height)
+        CGDisplayModeGetHeight(current) == game_resolution_height &&
+        CGDisplayModeGetPixelWidth(current) == game_resolution_width &&
+        CGDisplayModeGetPixelHeight(current) == game_resolution_height)
     {
         CGDisplayModeRelease(current);
         return;
     }
     refresh = CGDisplayModeGetRefreshRate(current);
 
-    modes = copy_display_modes(display, FALSE);
+    /* every mode, scaled duplicates included: copy_display_modes() would list the
+       desktop's own mode for its size, scaled or not */
+    options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+                                 (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
+                                 &kCFTypeDictionaryValueCallBacks);
+    modes = CGDisplayCopyAllDisplayModes(display, options);
+    if (options) CFRelease(options);
     for (i = 0; modes && i < CFArrayGetCount(modes); i++)
     {
         mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         if (CGDisplayModeGetWidth(mode) != game_resolution_width ||
             CGDisplayModeGetHeight(mode) != game_resolution_height ||
+            CGDisplayModeGetPixelWidth(mode) != game_resolution_width ||
+            CGDisplayModeGetPixelHeight(mode) != game_resolution_height ||
+            !display_mode_is_supported(mode) ||
             display_mode_bits_per_pixel(mode) != display_mode_bits_per_pixel(current))
             continue;
         diff = CGDisplayModeGetRefreshRate(mode) - refresh;
@@ -1184,7 +1222,7 @@ static void switch_to_game_resolution(void)
     }
 
     if (!best)
-        WARN("no %ux%u mode for GameResolution\n", game_resolution_width, game_resolution_height);
+        WARN("no unscaled %ux%u mode for GameResolution\n", game_resolution_width, game_resolution_height);
     else
     {
         TRACE("switching to %zux%zu (%zux%zu pixels) @%.2f Hz for a game\n", CGDisplayModeGetWidth(best),
@@ -1192,6 +1230,8 @@ static void switch_to_game_resolution(void)
               CGDisplayModeGetPixelHeight(best), CGDisplayModeGetRefreshRate(best));
         if (!macdrv_set_display_mode(display, best))
             WARN("failed to switch to the game resolution\n");
+        else
+            game_display_mode = CGDisplayModeRetain(best);
     }
     if (modes) CFRelease(modes);
     CGDisplayModeRelease(current);
