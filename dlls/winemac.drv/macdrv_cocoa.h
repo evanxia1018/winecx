@@ -606,6 +606,9 @@ extern int is_skyrim_se_launcher(void);
 
 /* CW HACK 22435 */
 extern void macdrv_client_surface_presented(const macdrv_event *event);
+extern void macdrv_pace_note_window_thread(void);
+extern void macdrv_pace_pump(unsigned int flags);
+extern void macdrv_pace_process_sent(void);
 extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
 void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
 

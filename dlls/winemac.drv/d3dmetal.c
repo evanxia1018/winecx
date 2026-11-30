@@ -431,6 +431,7 @@ void macdrv_client_surface_presented(const macdrv_event *event)
     TRACE("client_surface %p\n", event->client_surface_presented.client_surface);
 
     client_surface_present(event->client_surface_presented.client_surface);
+    macdrv_pace_note_window_thread();
 }
 
 static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface)

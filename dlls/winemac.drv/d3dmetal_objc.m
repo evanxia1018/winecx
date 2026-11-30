@@ -24,7 +24,9 @@
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
@@ -32,7 +34,927 @@
 #import "cocoa_window.h"
 #import "d3dmetal_objc.h"
 
+#include <mach/mach_time.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+
+
+/* WINEMAC_PACE_FPS=N: a frame limiter at the start of the game's frames, in step with the
+ * display: N fps on a fixed refresh rate display with every frame on screen for the same
+ * time and little input latency. For any game presenting through WineMetalLayer (D3DMetal,
+ * DXMT) whose window thread pumps messages once per frame before reading input.
+ *
+ * Steady frames on a fixed refresh need each frame on screen for the same number of
+ * refreshes (3 at 40 fps on 120 Hz). A limiter at present time (D3DMetal's D3DM_MAX_FPS, a
+ * D3D sync interval of 3) gets that, but the game runs ahead until finished frames queue
+ * up for the display, and every frame queued adds a frame of latency (Black Myth: Wukong:
+ * 123 ms from input to screen with Unreal's own sync options; The Witcher 3: 137 ms). A
+ * game's own limiter waits before the game reads input, so nothing queues, but it keeps
+ * its own time, not the display's: now and then a frame finishes just after a refresh and
+ * stays on screen a refresh longer (97% of frames on time).
+ *
+ * This limiter waits where a game's own does: the thread owning the game's window is held
+ * when it first pumps messages (PeekMessage and the like, for input) in a frame, until
+ * "lead" seconds before the refresh that frame is due at: the latest frame on screen (its
+ * drawable's presentedTime) plus a frame time for every frame started since. Frames in
+ * flight so push the start back, and nothing queues (Wukong 85-94 ms with 99.2-99.5% of
+ * frames on time, The Witcher 3 55-69 ms with 99.7%). Frames are counted by those pumps,
+ * the frames they show as by the drawables asked for: to line the two counts up, pacing
+ * begins by holding the game until every frame presented so far is on screen (D3DMetal
+ * queues up to 4 with its D3DM_MAX_FPS, asking for a frame's drawable only when it
+ * presents it, up to 100 ms after the game's Present), and does that again whenever the
+ * counts get out of step; a game that doesn't stop presenting meanwhile (a loading screen
+ * drawn by another thread) isn't paced for 5 s. A frame still on its way between the
+ * game's threads then shows as the drawable after the one counted: the counts are lined
+ * up again by the time from a frame's start to its drawable (pacer_realign).
+ *
+ * A frame a refresh late that was held makes the lead 6 ms longer, a frame on time a
+ * little shorter, so that WINEMAC_PACE_LATE percent of the frames held are late (default
+ * 1; 0.3 for Wukong, which keeps its GPU 85% busy at 40 fps: 1 let 2% of the frames come
+ * late, a few ms after their refresh). The rarest GPU spikes would need a frame or two
+ * more latency for every frame; the lead is at most 3 frames, 75 ms. A frame late although
+ * its GPU work was done a refresh earlier than frames on time need doesn't count: what
+ * came after (macOS compositing it: a window, a screen recording, a 10-bit layer) made it
+ * late, and a longer lead would only add latency. When late frames come in a run (2 in 8
+ * frames: the GPU needs more than a frame's time for a while), the game isn't held until 8
+ * frames in a row are on time again: holding it then only leaves the GPU idle between
+ * frames and makes more of them late. Meanwhile frames queue up as without pacing, and the
+ * first frames held after wait longer until the queue is gone. A frame done early waits
+ * for its refresh in the translation layer's own limiter, set a little above N
+ * (D3DM_MAX_FPS=45 for 40: no two frames less than 22 ms apart, so never two refreshes;
+ * or a D3D sync interval of 3), with the game's own limiter off and VSync on.
+ *
+ * WINEMAC_PACE_LOG=1 prints the pacing every 2 s, 2 also every frame (pump, start,
+ * present, gpu done, shown), 3 every pump with its flags; WINEMAC_PACE_DRY=1 measures and
+ * logs without holding the game; WINEMAC_PACE_SPIN=1 spins instead of sleeping in the hold.
+ */
+static struct
+{
+    pthread_mutex_t lock;
+    double fps;                 /* 0: off */
+    int dry, log, spin;
+    double period;              /* the display's refresh period, s */
+    int beats;                  /* refreshes per frame */
+    double lead;                /* s from letting a frame start to the refresh it's due at */
+    double lead_down;           /* s the lead gets shorter by after a frame on time */
+    double lead_down_steady;    /* that once frames have been late (WINEMAC_PACE_LATE) */
+    uint64_t late_ids[2];       /* the latest two late frames */
+    uint64_t presents;          /* drawables asked for: the id of the frame each shows */
+    uint64_t starts;            /* frames started (first pumps): the id a frame will show as */
+    uint64_t retired;           /* drawables shown or dropped */
+    double presented_at;        /* when the latest drawable was asked for */
+    int in_step;                /* starts and presents counted alike since the latest drain */
+    uint64_t first_id;          /* the first frame after a drain: not late or on time */
+    double paused_until;        /* no pacing until then (a drain that didn't empty) */
+    uint64_t shown_id;          /* the latest frame on screen */
+    double shown_time;
+    double released;            /* when the latest frame was let start */
+    double release[64];         /* when frame id % 64 was let start */
+    double presented[64];       /* when frame id % 64 asked for its drawable */
+    double gpu_done[64];        /* when frame gpu_done_id[id % 64]'s GPU work was done */
+    uint64_t gpu_done_id[64];
+    double slack[128];          /* from GPU work done to refresh, of the latest frames on time */
+    unsigned int slacks;
+    uint64_t held_id;           /* the frame being held, 0 if none */
+    char was_held[64];          /* whether frame id % 64 was held */
+    int unpaced;                /* frames on time still needed before holding again */
+    double pumped;              /* the window thread's latest pump */
+    pthread_t thread;           /* the thread owning the game's window */
+    int have_thread;
+    double log_time, log_latency, log_wait, log_ahead, log_drain_time;
+    unsigned int log_frames, log_late, log_late_held, log_late_shown, log_held, log_free, log_drains, log_realigned;
+} pacer = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static pthread_once_t pacer_once = PTHREAD_ONCE_INIT;
+
+/* the longest lead: 3 frames, at least 75 ms (The Witcher 3 at 60 fps in a window, its frames
+   counted one off: 63-72 ms; more lets the lead grow while the screen is recorded, which has
+   macOS composite every frame and frames need more time to the screen) */
+static double pacer_max_lead(double frame)
+{
+    return fmax(3 * frame, 0.075);
+}
+static const double pace_lead_up = 0.006, pace_lead_down_start = 0.0001;
+
+static double host_seconds(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+}
+
+/* host time as Windows' QueryPerformanceCounter ms (Wine: mach_continuous_time), for logs */
+static double log_ms(double host)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (host + ((double)mach_continuous_time() - (double)mach_absolute_time()) * tb.numer / tb.denom / 1e9) * 1000;
+}
+
+static void wait_until_host_seconds(double t)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    mach_wait_until((uint64_t)(t * 1e9 * tb.denom / tb.numer));
+}
+
+static void pacer_init(void)
+{
+    double late;
+    const char *s = getenv("WINEMAC_PACE_FPS");
+    pacer.fps = s ? strtod(s, NULL) : 0;
+    if (!(pacer.fps >= 1 && pacer.fps <= 1000)) pacer.fps = 0;
+    s = getenv("WINEMAC_PACE_LOG");
+    pacer.log = s ? atoi(s) : 0;
+    s = getenv("WINEMAC_PACE_DRY");
+    pacer.dry = s && s[0] == '1';
+    s = getenv("WINEMAC_PACE_SPIN");
+    pacer.spin = s && s[0] == '1';
+    s = getenv("WINEMAC_PACE_LATE");
+    late = s ? strtod(s, NULL) / 100 : 0.01;
+    if (!(late > 0.0005 && late < 0.2)) late = 0.01;
+    pacer.lead_down_steady = pace_lead_up * late / (1 - late);
+    pacer.lead_down = fmax(pace_lead_down_start, pacer.lead_down_steady);
+}
+
+static BOOL pacer_enabled(void)
+{
+    pthread_once(&pacer_once, pacer_init);
+    return pacer.fps > 0;
+}
+
+/* lock held */
+static void pacer_set_beats(void)
+{
+    long beats = lround(1.0 / (pacer.period * pacer.fps));
+    pacer.beats = beats < 1 ? 1 : beats;
+}
+
+/* lock held. Frames are counted twice, by their starts and by their drawables, and the
+   counts are lined up when pacing begins: every frame presented is on screen, so the next
+   to start shows as the next drawable. But a frame can still be on its way then, between
+   the game's threads, and come after (Black Myth: Wukong, after a hold: its render thread
+   presented the frame before only once the game thread went on): then every frame shows
+   as the drawable after the one counted, and is due a frame later than paced for. A
+   frame's drawable comes a steady time after its start (Wukong 11 ms; never before it),
+   so the count it shows as is the one that makes that time shortest but not negative, if
+   that is clearly less than a frame: checked over the latest 12 frames held on every
+   drawable, the starts are counted again. */
+static void pacer_realign(uint64_t id)
+{
+    static const int n = 12;
+    int best = 0, off, i, j;
+    double med[3], frame = pacer.beats * pacer.period;
+
+    if (!pacer.in_step || pacer.unpaced || id < pacer.first_id + n + 2 || pacer.starts < id) return;
+    /* only while frames are held: frames let run start as soon as the one before is done,
+       and a drawable can come after the next frame's start */
+    for (i = 0; i < n; i++) if (!pacer.was_held[(pacer.starts - i) % 64]) return;
+    for (off = -1; off <= 1; off++)
+    {
+        double d[12];
+        int valid = 0;
+        for (i = 0; i < n; i++)
+        {
+            uint64_t k = id - 1 - i;
+            double v = pacer.presented[k % 64] - pacer.release[(k + off) % 64];
+            if (k + off < pacer.first_id || k + off > pacer.starts || !(v > 0.001 && v < 0.2)) continue;
+            d[valid++] = v;
+        }
+        if (valid < n * 3 / 4) { med[off + 1] = -1; continue; }
+        for (i = 1; i < valid; i++)
+            for (j = i; j > 0 && d[j - 1] > d[j]; j--) { double t = d[j]; d[j] = d[j - 1]; d[j - 1] = t; }
+        med[off + 1] = d[valid / 2];
+    }
+    best = med[1] > 0 ? 0 : 2;
+    for (off = -1; off <= 1; off++)
+        if (med[off + 1] > 0 && (best == 2 || med[off + 1] < med[best + 1])) best = off;
+    if (best == 2 || !best || med[best + 1] > 0.6 * frame || (med[1] > 0 && med[1] - med[best + 1] < 0.4 * frame)) return;
+
+    /* frame start id + best shows as drawable id: number the starts as their drawables */
+    if (best > 0)
+        for (i = 0; i < 63; i++)
+        {
+            uint64_t k = pacer.starts - 63 + i;
+            pacer.release[k % 64] = pacer.release[(k + 1) % 64];
+            pacer.was_held[k % 64] = pacer.was_held[(k + 1) % 64];
+        }
+    else
+        for (i = 0; i < 63; i++)
+        {
+            uint64_t k = pacer.starts + 1 - i;
+            pacer.release[k % 64] = pacer.release[(k - 1) % 64];
+            pacer.was_held[k % 64] = pacer.was_held[(k - 1) % 64];
+        }
+    pacer.starts -= best;
+    if (pacer.held_id) pacer.held_id -= best;
+    pacer.lead = fmin(fmax(pacer.lead - best * frame, -3 * frame), pacer_max_lead(frame));
+    pacer.log_realigned++;
+    if (pacer.log >= 2)
+        fprintf(stderr, "winemac pace: frame starts recounted by %d (start to drawable %.1f / %.1f / %.1f ms)\n",
+                -best, med[0] * 1000, med[1] * 1000, med[2] * 1000);
+}
+
+/* A drawable is being asked for: a frame is being presented. Returns its id. */
+static uint64_t pacer_frame_presenting(void)
+{
+    double now = host_seconds();
+    uint64_t id;
+
+    pthread_mutex_lock(&pacer.lock);
+    if (!pacer.period || !(pacer.presents & 255))
+    {
+        /* the main display's nominal refresh (a game's full screen window is there);
+           the times frames reach the screen refine it */
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+        if (mode) CGDisplayModeRelease(mode);
+        if (hz < 1) hz = 60;
+        if (!pacer.period || fabs(pacer.period * hz - 1) > 0.05)
+        {
+            pacer.period = 1 / hz;
+            pacer_set_beats();
+            if (!pacer.lead) pacer.lead = 2 * pacer.beats * pacer.period;
+        }
+    }
+    id = ++pacer.presents;
+    pacer.presented_at = now;
+    pacer.presented[id % 64] = now;
+    pacer_realign(id);
+    pthread_mutex_unlock(&pacer.lock);
+    if (pacer.log >= 2)
+        fprintf(stderr, "winemac pace: %.3f present %llu\n", log_ms(now), (unsigned long long)id);
+    return id;
+}
+
+/* lock held: the least time from GPU work done to refresh that frames need to be on time, as
+   the 5th percentile of the latest 128 frames on time's */
+static double pacer_needed_slack(void)
+{
+    double d[128];
+    unsigned int n = pacer.slacks < 128 ? pacer.slacks : 128, i, j;
+    for (i = 0; i < n; i++)
+    {
+        d[i] = pacer.slack[i];
+        for (j = i; j > 0 && d[j - 1] > d[j]; j--) { double t = d[j]; d[j] = d[j - 1]; d[j - 1] = t; }
+    }
+    return d[n / 20];
+}
+
+/* Frame id reached the screen at t (presentedTime; 0 if it never did). */
+static void pacer_presented(uint64_t id, double t)
+{
+    pthread_mutex_lock(&pacer.lock);
+    pacer.retired++;
+    if (t > 0 && id > pacer.shown_id)
+    {
+        double frame = pacer.beats * pacer.period;
+
+        if (pacer.shown_id)
+        {
+            double iv = t - pacer.shown_time;
+            long k = lround(iv / pacer.period);
+
+            if (k >= 1 && k <= 16 && fabs(iv - k * pacer.period) < 0.2 * pacer.period)
+            {
+                pacer.period += (iv / k - pacer.period) * 0.01;
+                pacer_set_beats();
+                frame = pacer.beats * pacer.period;
+            }
+            /* one frame after the other: late if it stayed a refresh longer */
+            if (id == pacer.shown_id + 1 && id != pacer.first_id)
+            {
+                double done = pacer.gpu_done_id[id % 64] == id ? pacer.gpu_done[id % 64] : 0;
+                /* time from its GPU work done to its refresh */
+                double slack = done > 0 && t - done < 0.5 ? pacer.shown_time + frame - done : -1;
+                BOOL late = iv > frame + 0.5 * pacer.period;
+
+                if (!late && slack >= 0) pacer.slack[pacer.slacks++ % 128] = slack;
+                /* late although its GPU work was done a refresh earlier than frames on time need:
+                   what comes after was late (the compositor: Black Myth: Wukong, The Witcher 3
+                   in a window), not the frame's start, and a longer lead only adds latency */
+                if (late && slack >= 0 && pacer.slacks >= 40 && slack >= pacer_needed_slack() + pacer.period)
+                {
+                    pacer.log_late++;
+                    pacer.log_late_shown++;
+                }
+                else if (late)
+                {
+                    if (pacer.was_held[id % 64] && !pacer.unpaced)
+                    {
+                        pacer.lead = fmin(pacer.lead + pace_lead_up, pacer_max_lead(frame));
+                        pacer.lead_down = pacer.lead_down_steady;
+                        pacer.log_late_held++;
+                    }
+                    /* a run of late frames */
+                    if (pacer.late_ids[0] && id - pacer.late_ids[0] <= 8) pacer.unpaced = 8;
+                    pacer.late_ids[1] = pacer.late_ids[0];
+                    pacer.late_ids[0] = id;
+                    pacer.log_late++;
+                }
+                else if (pacer.unpaced)
+                    pacer.unpaced--;
+                else
+                    pacer.lead = fmax(pacer.lead - pacer.lead_down, -3 * frame);
+            }
+        }
+        if (pacer.release[id % 64] > 0 && t > pacer.release[id % 64] && t - pacer.release[id % 64] < 0.5)
+        {
+            pacer.log_latency += t - pacer.release[id % 64];
+            pacer.log_frames++;
+        }
+        if (pacer.log >= 2)
+            fprintf(stderr, "winemac pace: %.3f shown %llu\n", log_ms(t), (unsigned long long)id);
+        pacer.shown_id = id;
+        pacer.shown_time = t;
+
+        if (pacer.log && t - pacer.log_time >= 2)
+        {
+            if (pacer.log_time)
+                fprintf(stderr, "winemac pace: %.0f fps on %.3f ms x%d%s, lead %.1f ms, %u late (%u held, %u after the GPU), %u held (%.1f ms), "
+                        "%u not, %.2f frames ahead of the screen at start, start to screen %.1f ms, %u drains (%.0f ms), %u recounts\n",
+                        pacer.fps, pacer.period * 1000, pacer.beats, pacer.dry ? " (dry run)" : "", pacer.lead * 1000,
+                        pacer.log_late, pacer.log_late_held, pacer.log_late_shown, pacer.log_held, pacer.log_held ? pacer.log_wait * 1000 / pacer.log_held : 0,
+                        pacer.log_free, pacer.log_held + pacer.log_free ? pacer.log_ahead / (pacer.log_held + pacer.log_free) : 0,
+                        pacer.log_frames ? pacer.log_latency * 1000 / pacer.log_frames : 0, pacer.log_drains,
+                        pacer.log_drain_time * 1000, pacer.log_realigned);
+            pacer.log_time = t;
+            pacer.log_latency = pacer.log_wait = pacer.log_ahead = pacer.log_drain_time = 0;
+            pacer.log_frames = pacer.log_late = pacer.log_late_held = pacer.log_held = pacer.log_free = pacer.log_drains = 0;
+            pacer.log_realigned = pacer.log_late_shown = 0;
+        }
+    }
+    pthread_mutex_unlock(&pacer.lock);
+}
+
+/* CLIENT_SURFACE_PRESENTED is handled on the thread owning the window: the one to hold */
+void macdrv_pace_note_window_thread(void)
+{
+    if (!pacer_enabled() || pacer.have_thread) return;
+    pthread_mutex_lock(&pacer.lock);
+    pacer.thread = pthread_self();
+    pacer.have_thread = 1;
+    pthread_mutex_unlock(&pacer.lock);
+}
+
+/* The window thread pumps messages (PeekMessage flags), before the driver's events are
+   handled. Its first pump in a frame starts the next frame: hold it until then. A pump for
+   other messages than input doesn't start a frame: Unreal Engine's game thread peeks with
+   PM_NOREMOVE | PM_QS_SENDMESSAGE about every millisecond while it waits for its render
+   thread (Black Myth: Wukong); counted as a frame, it was held mid-frame and the counts got
+   out of step: 4% of its frames came late. */
+void macdrv_pace_pump(unsigned int flags)
+{
+    static const unsigned int qs_input = 0x0001 /* QS_KEY */ | 0x0002 /* QS_MOUSEMOVE */ |
+                                         0x0004 /* QS_MOUSEBUTTON */ | 0x0400 /* QS_RAWINPUT */;
+    double now, frame, due = 0, wake = 0, wait, gap;
+    uint64_t id;
+
+    if (!pacer_enabled() || !pacer.have_thread || !pthread_equal(pacer.thread, pthread_self())) return;
+    if ((flags >> 16) && !((flags >> 16) & qs_input))
+    {
+        if (pacer.log >= 3) fprintf(stderr, "winemac pace: %.3f pump %#x, not input\n", log_ms(host_seconds()), flags);
+        return;
+    }
+
+    now = host_seconds();
+    gap = now - pacer.pumped;
+    pacer.pumped = now;
+    if (pacer.log >= 3 || (pacer.log >= 2 && gap > 0.0005))
+        fprintf(stderr, "winemac pace: %.3f pump %#x\n", log_ms(now), flags);
+
+    pthread_mutex_lock(&pacer.lock);
+    frame = pacer.beats * pacer.period;
+    /* not a frame's first pump: one right after another (a pump handling its messages) */
+    if (!frame || gap < 0.002 || now < pacer.paused_until)
+    {
+        pthread_mutex_unlock(&pacer.lock);
+        return;
+    }
+    if (pacer.in_step)
+    {
+        id = ++pacer.starts;
+        /* the frame just started shows as id: by now the game presented the frame before
+           it, or one or two before that (presented once the next started; asked for a bit
+           after Present) - else counts are out of step (a frame without a pump, a pump
+           that isn't a frame) */
+        if (pacer.presents >= id || pacer.presents + 4 < id) pacer.in_step = 0;
+    }
+    if (!pacer.in_step)
+    {
+        double start = now;
+        BOOL empty;
+
+        if (!pacer.dry)
+        {
+            /* until every frame presented is on screen and none came for 2 frames */
+            while (!(empty = pacer.presents == pacer.retired && now - pacer.presented_at > 2 * frame) &&
+                   now - start < 0.5)
+            {
+                pthread_mutex_unlock(&pacer.lock);
+                macdrv_pace_process_sent();
+                usleep(500);
+                pthread_mutex_lock(&pacer.lock);
+                now = host_seconds();
+            }
+            pacer.log_drains++;
+            pacer.log_drain_time += now - start;
+            if (!empty)
+            {
+                pacer.paused_until = now + 5;
+                pthread_mutex_unlock(&pacer.lock);
+                if (pacer.log) fprintf(stderr, "winemac pace: frames keep coming, not pacing for 5 s\n");
+                return;
+            }
+        }
+        id = pacer.starts = pacer.presents + 1;
+        pacer.first_id = id;
+        pacer.was_held[id % 64] = 1;
+        pacer.in_step = 1;
+        pacer.released = pacer.pumped = pacer.release[id % 64] = now;
+        pthread_mutex_unlock(&pacer.lock);
+        if (pacer.log >= 2)
+            fprintf(stderr, "winemac pace: %.3f start %llu after %.1f ms draining\n", log_ms(now),
+                    (unsigned long long)id, (now - start) * 1000);
+        return;
+    }
+    if (pacer.shown_id && now - pacer.shown_time < 0.5 && id > pacer.shown_id && !pacer.unpaced)
+    {
+        due = pacer.shown_time + (id - pacer.shown_id) * frame;
+        wake = fmin(due - pacer.lead, now + 1.5 * frame);
+        if (wake <= now) wake = 0;
+        pacer.log_ahead += id - pacer.shown_id;
+    }
+    wait = wake ? wake - now : 0;
+    pacer.was_held[id % 64] = wake && !pacer.dry;
+    pacer.held_id = id;
+    if (wake) pacer.log_held++;
+    else pacer.log_free++;
+    pacer.log_wait += wait;
+    if (pacer.dry) wake = 0;
+    pthread_mutex_unlock(&pacer.lock);
+
+    if (pacer.log >= 2)
+        fprintf(stderr, "winemac pace: %.3f start %llu, due %.3f, wait %.2f ms\n", log_ms(now),
+                (unsigned long long)id, due ? log_ms(due) : 0, wait * 1000);
+    /* Holding the thread, handle the messages other threads send to its windows meanwhile, every
+       0.5 ms: a D3D swap chain's Present sends some to the game's window and waits until they are
+       handled (Black Myth: Wukong's render thread did, on every frame); else the frame before
+       the one held waits for the hold to end before it is presented, and comes late. */
+    while (wake && (now = host_seconds()) < wake)
+    {
+        macdrv_pace_process_sent();
+        if (!pacer.spin) wait_until_host_seconds(fmin(wake, now + 0.0005));
+    }
+
+    pthread_mutex_lock(&pacer.lock);
+    /* the pumps right after the hold are the same frame's (renumbered if recounted meanwhile) */
+    pacer.released = pacer.pumped = pacer.release[pacer.held_id % 64] = host_seconds();
+    pacer.held_id = 0;
+    pthread_mutex_unlock(&pacer.lock);
+}
+
+
+/* WINEMAC_LOG_SCALER=1 prints, every 2 s, the sizes D3DMetal gives MetalFX's upscaler for
+ * DLSS (and the sizes in its own descriptors) and how many frames MetalFX upscaled, to
+ * check what a game's dynamic resolution does.
+ */
+static const char *scaler_sels[] =
+{
+    "setInputContentWidth:", "setInputContentHeight:", "setContentWidth:", "setContentHeight:",
+    "setInputWidth:", "setInputHeight:", "setOutputWidth:", "setOutputHeight:", "encodeToCommandBuffer:",
+};
+#define SCALER_SELS (sizeof(scaler_sels) / sizeof(scaler_sels[0]))
+
+static struct
+{
+    pthread_mutex_t lock;
+    int enabled, scans, frames;
+    Method hooked[256];
+    unsigned int nhooked;
+    struct { unsigned int n; NSUInteger min, max; double sum; } stat[SCALER_SELS];
+    double since;
+} scaler_log = { PTHREAD_MUTEX_INITIALIZER, -1 };
+
+static void scaler_note(unsigned int sel, NSUInteger value)
+{
+    double now = host_seconds();
+    unsigned int i;
+
+    pthread_mutex_lock(&scaler_log.lock);
+    if (!scaler_log.stat[sel].n++) scaler_log.stat[sel].min = scaler_log.stat[sel].max = value;
+    if (value < scaler_log.stat[sel].min) scaler_log.stat[sel].min = value;
+    if (value > scaler_log.stat[sel].max) scaler_log.stat[sel].max = value;
+    scaler_log.stat[sel].sum += value;
+    if (now - scaler_log.since >= 2)
+    {
+        fprintf(stderr, "winemac scaler: %.3f", log_ms(now));
+        for (i = 0; i < SCALER_SELS; i++)
+        {
+            if (!scaler_log.stat[i].n) continue;
+            if (i == SCALER_SELS - 1)
+                fprintf(stderr, ", %s x%u", scaler_sels[i], scaler_log.stat[i].n);
+            else
+                fprintf(stderr, ", %s x%u %lu..%lu mean %.0f", scaler_sels[i], scaler_log.stat[i].n,
+                        (unsigned long)scaler_log.stat[i].min, (unsigned long)scaler_log.stat[i].max,
+                        scaler_log.stat[i].sum / scaler_log.stat[i].n);
+        }
+        fprintf(stderr, "\n");
+        memset(scaler_log.stat, 0, sizeof(scaler_log.stat));
+        scaler_log.since = now;
+    }
+    pthread_mutex_unlock(&scaler_log.lock);
+}
+
+/* and the heights of the viewports the game renders to (Metal's render encoders), the most
+   used first: a game's dynamic resolution renders its scene to a part of its targets */
+static struct
+{
+    pthread_mutex_t lock;
+    unsigned int height[64], count[64], used, total;
+    double since;
+} viewport_log = { PTHREAD_MUTEX_INITIALIZER };
+
+static void viewport_note(double height)
+{
+    unsigned int h = height + 0.5, i, j, best;
+    double now = host_seconds();
+
+    pthread_mutex_lock(&viewport_log.lock);
+    for (i = 0; i < viewport_log.used; i++) if (viewport_log.height[i] == h) break;
+    if (i == viewport_log.used && i < 64) { viewport_log.height[i] = h; viewport_log.count[i] = 0; viewport_log.used++; }
+    if (i < 64) viewport_log.count[i]++;
+    viewport_log.total++;
+    if (now - viewport_log.since >= 2)
+    {
+        fprintf(stderr, "winemac viewports: %.3f %u:", log_ms(now), viewport_log.total);
+        for (j = 0; j < 10 && j < viewport_log.used; j++)
+        {
+            for (best = j, i = j + 1; i < viewport_log.used; i++)
+                if (viewport_log.count[i] > viewport_log.count[best]) best = i;
+            h = viewport_log.height[best]; viewport_log.height[best] = viewport_log.height[j]; viewport_log.height[j] = h;
+            i = viewport_log.count[best]; viewport_log.count[best] = viewport_log.count[j]; viewport_log.count[j] = i;
+            fprintf(stderr, " %u x%u", viewport_log.height[j], viewport_log.count[j]);
+        }
+        fprintf(stderr, "\n");
+        viewport_log.used = viewport_log.total = 0;
+        viewport_log.since = now;
+    }
+    pthread_mutex_unlock(&viewport_log.lock);
+}
+
+/* Metal's struct viewport */
+struct viewport { double x, y, width, height, znear, zfar; };
+
+static void viewport_hook_method(Class cls, Method method)
+{
+    unsigned int i;
+    SEL name = method_getName(method);
+
+    for (i = 0; i < scaler_log.nhooked; i++) if (scaler_log.hooked[i] == method) return;
+    if (scaler_log.nhooked == sizeof(scaler_log.hooked) / sizeof(scaler_log.hooked[0])) return;
+    scaler_log.hooked[scaler_log.nhooked++] = method;
+
+    if (!strcmp(sel_getName(name), "setViewport:"))
+    {
+        void (*orig)(id, SEL, struct viewport) = (void (*)(id, SEL, struct viewport))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id obj, struct viewport viewport) {
+            viewport_note(viewport.height);
+            orig(obj, name, viewport);
+        }));
+    }
+    else
+    {
+        void (*orig)(id, SEL, const struct viewport *, NSUInteger) =
+            (void (*)(id, SEL, const struct viewport *, NSUInteger))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id obj, const struct viewport *viewports, NSUInteger count) {
+            if (count) viewport_note(viewports[0].height);
+            orig(obj, name, viewports, count);
+        }));
+    }
+    fprintf(stderr, "winemac scaler: hooked -[%s %s]\n", class_getName(cls), sel_getName(name));
+}
+
+static void scaler_hook_method(Class cls, Method method, unsigned int sel)
+{
+    unsigned int i;
+    SEL name = method_getName(method);
+
+    for (i = 0; i < scaler_log.nhooked; i++) if (scaler_log.hooked[i] == method) return;
+    if (scaler_log.nhooked == sizeof(scaler_log.hooked) / sizeof(scaler_log.hooked[0])) return;
+    scaler_log.hooked[scaler_log.nhooked++] = method;
+
+    if (sel == SCALER_SELS - 1)
+    {
+        void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id obj, id buffer) {
+            scaler_note(sel, 0);
+            orig(obj, name, buffer);
+        }));
+    }
+    else
+    {
+        void (*orig)(id, SEL, NSUInteger) = (void (*)(id, SEL, NSUInteger))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id obj, NSUInteger value) {
+            scaler_note(sel, value);
+            orig(obj, name, value);
+        }));
+    }
+    fprintf(stderr, "winemac scaler: hooked -[%s %s]\n", class_getName(cls), sel_getName(name));
+}
+
+/* hook the methods in MetalFX's and D3DMetal's classes that implement them; again every
+   240 frames for the first 10 times, for classes loaded later */
+static void scaler_log_hook(void)
+{
+    unsigned int count, i, j, k, methods;
+    Class *classes;
+
+    if (scaler_log.enabled < 0) scaler_log.enabled = getenv("WINEMAC_LOG_SCALER") != NULL;
+    if (!scaler_log.enabled || scaler_log.scans >= 10 || scaler_log.frames++ % 240) return;
+    scaler_log.scans++;
+
+    classes = objc_copyClassList(&count);
+    for (i = 0; i < count; i++)
+    {
+        const char *name = class_getName(classes[i]);
+        Method *list;
+
+        if (!strncmp(name, "AGX", 3))
+        {
+            list = class_copyMethodList(classes[i], &methods);
+            for (j = 0; j < methods; j++)
+            {
+                const char *sel = sel_getName(method_getName(list[j]));
+                if (!strcmp(sel, "setViewport:") || !strcmp(sel, "setViewports:count:"))
+                    viewport_hook_method(classes[i], list[j]);
+            }
+            free(list);
+            continue;
+        }
+        if (strncmp(name, "MDE", 3) && strncmp(name, "_MFX", 4) && strncmp(name, "_M4FX", 5) &&
+            strncmp(name, "_MTL4FX", 7) && strncmp(name, "MTLFX", 5) && strncmp(name, "MTL4FX", 6))
+            continue;
+        list = class_copyMethodList(classes[i], &methods);
+        for (j = 0; j < methods; j++)
+            for (k = 0; k < SCALER_SELS; k++)
+                if (!strcmp(sel_getName(method_getName(list[j])), scaler_sels[k]))
+                    scaler_hook_method(classes[i], list[j], k);
+        free(list);
+    }
+    free(classes);
+}
+
+
+/* When a frame's GPU work is done and its drawable can be shown, for the pacer: a Metal 4
+   queue (D3DMetal) shows a drawable once the work committed before -[MTL4CommandQueue
+   signalDrawable:] is done, so an event the queue signals right after it tells when; a
+   Metal 3 command buffer presenting one (-presentDrawable:) tells it when it completes. Also
+   WINEMAC_LOG_PRESENT=1: which methods of which classes present drawables (every 2 s), and
+   with 2 every drawable presented. */
+static struct
+{
+    pthread_mutex_t lock;
+    int level, scans, frames;
+    Method hooked[64];
+    unsigned int nhooked;
+    char names[16][96];
+    unsigned int counts[16], nnames;
+    double since;
+} present_log = { PTHREAD_MUTEX_INITIALIZER, -1 };
+
+static void present_note(const char *cls, const char *sel)
+{
+    char name[96];
+    unsigned int i;
+    double now = host_seconds();
+
+    if (!present_log.level) return;
+    snprintf(name, sizeof(name), "%s %s", cls, sel);
+    pthread_mutex_lock(&present_log.lock);
+    for (i = 0; i < present_log.nnames; i++) if (!strcmp(present_log.names[i], name)) break;
+    if (i == present_log.nnames && i < 16) { strcpy(present_log.names[i], name); present_log.counts[i] = 0; present_log.nnames++; }
+    if (i < 16) present_log.counts[i]++;
+    if (now - present_log.since >= 2)
+    {
+        fprintf(stderr, "winemac present: %.3f", log_ms(now));
+        for (i = 0; i < present_log.nnames; i++) fprintf(stderr, ", %s x%u", present_log.names[i], present_log.counts[i]);
+        fprintf(stderr, "\n");
+        present_log.nnames = 0;
+        present_log.since = now;
+    }
+    pthread_mutex_unlock(&present_log.lock);
+}
+
+/* frame id's GPU work was done at t */
+static void pacer_gpu_done(uint64_t id, double t)
+{
+    pthread_mutex_lock(&pacer.lock);
+    pacer.gpu_done[id % 64] = t;
+    pacer.gpu_done_id[id % 64] = id;
+    pthread_mutex_unlock(&pacer.lock);
+    if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f gpu done %llu\n", log_ms(t), (unsigned long long)id);
+}
+
+static void present_hook_method(Class cls, Method m)
+{
+    unsigned int i;
+    SEL sel = method_getName(m);
+    const char *name = sel_getName(sel), *cname = class_getName(cls);
+
+    for (i = 0; i < present_log.nhooked; i++) if (present_log.hooked[i] == m) return;
+    if (present_log.nhooked == 64) return;
+
+    if (!strcmp(name, "signalDrawable:"))
+    {
+        void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id drawable) {
+            static __thread int depth;  /* a subclass's method calling its superclass's */
+            static id<MTLSharedEvent> event;
+            static MTLSharedEventListener *listener;
+            static uint64_t value;
+
+            present_note(cname, name);
+            depth++;
+            orig(obj, sel, drawable);
+            depth--;
+            if (pacer_enabled() && !depth && [obj respondsToSelector:@selector(signalEvent:value:)])
+            {
+                uint64_t frame = pacer.presents;
+                if (!event)
+                {
+                    event = [[obj device] newSharedEvent];
+                    listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:
+                                dispatch_queue_create("winemac gpu done", DISPATCH_QUEUE_SERIAL)];
+                }
+                ((void (*)(id, SEL, id, uint64_t))objc_msgSend)(obj, @selector(signalEvent:value:), event, ++value);
+                [event notifyListener:listener atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
+                    pacer_gpu_done(frame, host_seconds());
+                }];
+            }
+        }));
+    }
+    else if (!strcmp(name, "presentDrawable:"))
+    {
+        void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id drawable) {
+            static __thread int depth;
+            present_note(cname, name);
+            if (pacer_enabled() && !depth)
+            {
+                uint64_t frame = pacer.presents;
+                [(id<MTLCommandBuffer>)obj addCompletedHandler:^(id<MTLCommandBuffer> cb) { pacer_gpu_done(frame, host_seconds()); }];
+            }
+            depth++;
+            orig(obj, sel, drawable);
+            depth--;
+        }));
+    }
+    else if (!strcmp(name, "presentDrawable:atTime:") || !strcmp(name, "presentDrawable:afterMinimumDuration:"))
+    {
+        void (*orig)(id, SEL, id, double) = (void (*)(id, SEL, id, double))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id drawable, double t) {
+            static __thread int depth;
+            present_note(cname, name);
+            if (pacer_enabled() && !depth)
+            {
+                uint64_t frame = pacer.presents;
+                [(id<MTLCommandBuffer>)obj addCompletedHandler:^(id<MTLCommandBuffer> cb) { pacer_gpu_done(frame, host_seconds()); }];
+            }
+            depth++;
+            orig(obj, sel, drawable, t);
+            depth--;
+        }));
+    }
+    else if (!present_log.level)
+        return;
+    else if (!strcmp(name, "present"))
+    {
+        void (*orig)(id, SEL) = (void (*)(id, SEL))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj) { present_note(cname, name); orig(obj, sel); }));
+    }
+    else if (!strcmp(name, "presentAtTime:") || !strcmp(name, "presentAfterMinimumDuration:"))
+    {
+        void (*orig)(id, SEL, double) = (void (*)(id, SEL, double))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj, double t) {
+            present_note(cname, name);
+            if (present_log.level >= 2) fprintf(stderr, "winemac present: %.3f %s %.4f %p\n", log_ms(host_seconds()), name, t, obj);
+            orig(obj, sel, t);
+        }));
+    }
+    else if (!strcmp(name, "waitForDrawable:"))
+    {
+        void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id drawable) { present_note(cname, name); orig(obj, sel, drawable); }));
+    }
+    else return;
+    present_log.hooked[present_log.nhooked++] = m;
+    if (present_log.level) fprintf(stderr, "winemac present: hooked -[%s %s]\n", cname, name);
+}
+
+/* the classes presenting drawables are loaded by the time the first drawable is asked for;
+   look again every 240 drawables, 10 times */
+static void present_hook(void)
+{
+    static const char *sels[] = { "present", "presentAtTime:", "presentAfterMinimumDuration:", "presentDrawable:",
+                                  "presentDrawable:atTime:", "presentDrawable:afterMinimumDuration:",
+                                  "signalDrawable:", "waitForDrawable:" };
+    unsigned int count, i, j, k, methods;
+    Class *classes;
+
+    if (present_log.level < 0)
+    {
+        const char *s = getenv("WINEMAC_LOG_PRESENT");
+        present_log.level = s ? atoi(s) : 0;
+    }
+    if ((!present_log.level && !pacer_enabled()) || present_log.scans >= 10 || present_log.frames++ % 240) return;
+    present_log.scans++;
+    classes = objc_copyClassList(&count);
+    for (i = 0; i < count; i++)
+    {
+        const char *name = class_getName(classes[i]);
+        Method *list;
+        if (strncmp(name, "AGX", 3) && strncmp(name, "_MTL", 4) && strncmp(name, "IOGPU", 5) &&
+            strncmp(name, "CAMetal", 7) && strncmp(name, "MTL", 3))
+            continue;
+        list = class_copyMethodList(classes[i], &methods);
+        for (j = 0; j < methods; j++)
+            for (k = 0; k < sizeof(sels) / sizeof(sels[0]); k++)
+                if (!strcmp(sel_getName(method_getName(list[j])), sels[k]))
+                    present_hook_method(classes[i], list[j]);
+        free(list);
+    }
+    free(classes);
+}
+
+
+/* WINEMAC_LOG_LAYERS=1: describe a game's window and layers 30, 90, 150 and 210 s into presenting, for
+   why macOS composites its drawables instead of showing them direct to the display */
+static void describe_layer(CALayer *layer, int depth)
+{
+    CALayer *sub;
+    fprintf(stderr, "winemac layers: %*s%s %p frame %.0f,%.0f %.0fx%.0f opaque %d hidden %d opacity %.2f "
+            "bg %d mask %d filters %d corner %.1f contents %d scale %.1f", depth * 2, "",
+            class_getName([layer class]), layer, layer.frame.origin.x, layer.frame.origin.y,
+            layer.frame.size.width, layer.frame.size.height, layer.opaque, layer.hidden, layer.opacity,
+            layer.backgroundColor != NULL, layer.mask != nil, (int)layer.filters.count, layer.cornerRadius,
+            layer.contents != nil, layer.contentsScale);
+    if ([layer isKindOfClass:[CAMetalLayer class]])
+    {
+        CAMetalLayer *m = (CAMetalLayer *)layer;
+        CGColorSpaceRef cs = m.colorspace;
+        CFStringRef name = cs ? CGColorSpaceCopyName(cs) : NULL;
+        fprintf(stderr, " | metal format %lu colorspace %s edr %d framebufferOnly %d displaySync %d drawable %.0fx%.0f "
+                "maxDrawables %lu presentsWithTransaction %d", (unsigned long)m.pixelFormat,
+                name ? [(NSString *)name UTF8String] : (cs ? "unnamed" : "none"), m.wantsExtendedDynamicRangeContent,
+                m.framebufferOnly, m.displaySyncEnabled, m.drawableSize.width, m.drawableSize.height,
+                (unsigned long)m.maximumDrawableCount, m.presentsWithTransaction);
+        if (name) CFRelease(name);
+    }
+    fprintf(stderr, "\n");
+    for (sub in layer.sublayers) describe_layer(sub, depth + 1);
+}
+
+static void layer_log(CAMetalLayer *layer)
+{
+    static int enabled = -1, done;
+    static double first;
+    NSView *view;
+    NSWindow *window;
+
+    if (enabled < 0) enabled = getenv("WINEMAC_LOG_LAYERS") != NULL;
+    if (!enabled || done >= 4) return;
+    if (!first) first = host_seconds();
+    if (host_seconds() - first < 30 + 60 * done) return;
+    done++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSView *v = [layer.delegate isKindOfClass:[NSView class]] ? (NSView *)layer.delegate : nil;
+        NSWindow *w = v.window;
+        NSScreen *screen = w.screen;
+        CALayer *root = w.contentView.superview.layer ? w.contentView.superview.layer : w.contentView.layer;
+
+        fprintf(stderr, "winemac layers: window %s %p frame %.0f,%.0f %.0fx%.0f style %#lx opaque %d alpha %.2f "
+                "fullscreen %d level %ld key %d main %d appActive %d occlusion %#lx hasShadow %d\n",
+                class_getName([w class]), w, w.frame.origin.x, w.frame.origin.y, w.frame.size.width,
+                w.frame.size.height, (unsigned long)w.styleMask, w.opaque, w.alphaValue,
+                (w.styleMask & NSWindowStyleMaskFullScreen) != 0, (long)w.level, w.keyWindow, w.mainWindow,
+                NSApp.active, (unsigned long)w.occlusionState, w.hasShadow);
+        fprintf(stderr, "winemac layers: screen %.0fx%.0f, menu bar visible %d, presentation options %#lx\n",
+                screen.frame.size.width, screen.frame.size.height, [NSMenu menuBarVisible],
+                (unsigned long)NSApp.currentSystemPresentationOptions);
+        for (v = w.contentView; v; v = v.superview)
+            fprintf(stderr, "winemac layers: view chain %s opaque %d wantsLayer %d\n", class_getName([v class]),
+                    v.opaque, v.wantsLayer);
+        if (root) describe_layer(root, 0);
+    });
+    (void)view; (void)window;
+}
 
 
 @implementation WineMetalLayer
@@ -74,6 +996,13 @@
      */
     - (id<CAMetalDrawable>) nextDrawable
     {
+        /* WINEMAC_PACE_FPS: the frame's id, before the event below lets the next frame start
+           (a game's fullscreen window is on the main display) */
+        uint64_t pace_id = pacer_enabled() ? pacer_frame_presenting() : 0;
+
+        scaler_log_hook();
+        present_hook();
+        layer_log(self);
         /* CAMetalLayer's delegate is the WineMetalView that contains it (seems like that's always true
          * for an NSView backing layer).
          * That WineMetalView's parent is the client_surface->cocoa_view WineContentView, it has the
@@ -99,7 +1028,10 @@
             }
         }
 
-        return [super nextDrawable];
+        id<CAMetalDrawable> drawable = [super nextDrawable];
+        if (pace_id && drawable)
+            [drawable addPresentedHandler:^(id<MTLDrawable> shown) { pacer_presented(pace_id, shown.presentedTime); }];
+        return drawable;
     }
 
 @end

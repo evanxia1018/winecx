@@ -256,6 +256,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pGetKeyNameText = macdrv_GetKeyNameText,
     .pMapVirtualKeyEx = macdrv_MapVirtualKeyEx,
     .pProcessEvents = macdrv_ProcessEvents,
+    .pMessagePump = macdrv_MessagePump,
     .pRegisterHotKey = macdrv_RegisterHotKey,
     .pSetCurrentProcessExplicitAppUserModelID = macdrv_SetCurrentProcessExplicitAppUserModelID,  /* CW Hack 22310 */
     .pSetCapture = macdrv_SetCapture,

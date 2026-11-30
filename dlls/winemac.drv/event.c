@@ -438,6 +438,33 @@ static int check_fd_events( int fd, int events )
 }
 
 /***********************************************************************
+ *              macdrv_pace_process_sent
+ *
+ * For the frame pacer (WINEMAC_PACE_FPS, d3dmetal_objc.m) holding a game's window thread:
+ * handle the messages other threads send to the thread's windows, nothing else.
+ */
+void macdrv_pace_process_sent(void)
+{
+    MSG msg;
+    NtUserPeekMessage(&msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+}
+
+
+/***********************************************************************
+ *              MessagePump   (MACDRV.@)
+ *
+ * A thread is about to look at its message queue (PeekMessage with flags, GetMessage:
+ * PM_REMOVE): a game's window thread does at the start of each frame, before it reads input.
+ */
+void macdrv_MessagePump(UINT flags)
+{
+#if defined(__x86_64__)
+    macdrv_pace_pump(flags);  /* WINEMAC_PACE_FPS, d3dmetal_objc.m */
+#endif
+}
+
+
+/***********************************************************************
  *              ProcessEvents   (MACDRV.@)
  */
 BOOL macdrv_ProcessEvents(DWORD mask)
