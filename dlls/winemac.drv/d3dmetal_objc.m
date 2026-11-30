@@ -37,6 +37,38 @@
 
 @implementation WineMetalLayer
 
+    /* WINEMAC_METAL_MAX_DRAWABLES=2: at most 2 drawables instead of CAMetalLayer's 3,
+     * whatever D3DMetal asks for. A game whose frames are paced by the display (D3D's
+     * sync interval) otherwise has up to 3 finished frames waiting to be shown, each
+     * adding a frame to the input latency: Black Myth: Wukong at 40 fps on 120 Hz took
+     * 166 ms from input to screen. With 2, one frame is on screen and the next is the
+     * only one waiting; nextDrawable then blocks D3DMetal's present, and so the game,
+     * until the frame on screen is replaced.
+     */
+    static NSUInteger forced_max_drawables(void)
+    {
+        static long value = -1;
+        if (value < 0)
+        {
+            const char *s = getenv("WINEMAC_METAL_MAX_DRAWABLES");
+            value = s ? strtol(s, NULL, 10) : 0;
+            if (value != 2 && value != 3) value = 0;
+        }
+        return value;
+    }
+
+    - (instancetype) init
+    {
+        if ((self = [super init]) && forced_max_drawables())
+            [super setMaximumDrawableCount:forced_max_drawables()];
+        return self;
+    }
+
+    - (void) setMaximumDrawableCount:(NSUInteger)count
+    {
+        [super setMaximumDrawableCount:forced_max_drawables() ? forced_max_drawables() : count];
+    }
+
     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
      * called for the corresponding client_surface.
      */
