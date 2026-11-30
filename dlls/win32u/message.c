@@ -3584,6 +3584,7 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
     int ret;
 
     user_check_not_lock();
+    user_driver->pMessagePump( flags );
     check_for_driver_events();
 
     if ((ret = peek_message( &msg, &filter )) <= 0)
@@ -3634,6 +3635,7 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
     int ret;
 
     user_check_not_lock();
+    user_driver->pMessagePump( PM_REMOVE );
     check_for_driver_events();
 
     if (first || last)

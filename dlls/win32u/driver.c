@@ -795,6 +795,10 @@ static BOOL nulldrv_ProcessEvents( DWORD mask )
     return FALSE;
 }
 
+static void nulldrv_MessagePump( UINT flags )
+{
+}
+
 static void nulldrv_ReleaseDC( HWND hwnd, HDC hdc )
 {
 }
@@ -1333,6 +1337,7 @@ static const struct user_driver_funcs lazy_load_driver =
     loaderdrv_FlashWindowEx,
     loaderdrv_GetDC,
     nulldrv_ProcessEvents,
+    nulldrv_MessagePump,
     nulldrv_ReleaseDC,
     nulldrv_ScrollDC,
     nulldrv_SetCapture,
@@ -1437,6 +1442,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(FlashWindowEx);
     SET_USER_FUNC(GetDC);
     SET_USER_FUNC(ProcessEvents);
+    SET_USER_FUNC(MessagePump);
     SET_USER_FUNC(ReleaseDC);
     SET_USER_FUNC(ScrollDC);
     SET_USER_FUNC(SetCapture);
