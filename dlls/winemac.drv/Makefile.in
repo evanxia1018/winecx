@@ -37,6 +37,7 @@ SOURCES = \
 	ime.c \
 	keyboard.c \
 	macdrv_main.c \
+	metal_archive.m \
 	mouse.c \
 	opengl.c \
 	surface.c \
