@@ -539,7 +539,12 @@ HKEY reg_create_key( HKEY root, const WCHAR *name, ULONG name_len,
     attr.Length = sizeof(attr);
     attr.RootDirectory = root;
     attr.ObjectName = &nameW;
-    attr.Attributes = 0;
+    /* like RegCreateKeyEx: REG_OPTION_OPEN_LINK opens an existing link key itself, not its
+       target (NtCreateKey takes that from OBJ_OPENLINK). Without it, write_source_to_registry()
+       couldn't point a display source's link at another source: the value went into the old
+       target, and once the main display changed, a display had no monitor (a 1024x768
+       "WinDisc" primary) or the old one's size until the next wineserver start. */
+    attr.Attributes = (options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
     attr.SecurityDescriptor = NULL;
     attr.SecurityQualityOfService = NULL;
 
@@ -560,6 +565,7 @@ HKEY reg_create_key( HKEY root, const WCHAR *name, ULONG name_len,
         {
             unsigned int subkey_options = options;
             if (i < len) subkey_options &= ~(REG_OPTION_CREATE_LINK | REG_OPTION_OPEN_LINK);
+            attr.Attributes = (subkey_options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
             nameW.Buffer = (WCHAR *)name + pos;
             nameW.Length = (i - pos) * sizeof(WCHAR);
             status = NtCreateKey( &ret, MAXIMUM_ALLOWED, &attr, 0, NULL, subkey_options, disposition );

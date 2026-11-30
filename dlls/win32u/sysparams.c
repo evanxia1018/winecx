@@ -1861,7 +1861,7 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
 static BOOL write_source_to_registry( struct source *source )
 {
     struct gpu *gpu = source->gpu;
-    unsigned int len, source_index = gpu->source_count;
+    unsigned int len, source_index = gpu->source_count, monitor_index;
     char name[64], buffer[MAX_PATH];
     WCHAR bufferW[MAX_PATH];
     HKEY hkey;
@@ -1888,6 +1888,18 @@ static BOOL write_source_to_registry( struct source *source )
     set_reg_value( source->key, state_flagsW, REG_DWORD, &source->state_flags,
                    sizeof(source->state_flags) );
     set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
+    /* add_monitor() lists this source's monitors again: drop those of an earlier
+       configuration (a display that mirrored this one) */
+    for (monitor_index = 0;; monitor_index++)
+    {
+        WCHAR nameW[32];
+        UNICODE_STRING str;
+
+        snprintf( name, sizeof(name), "MonitorID%u", monitor_index );
+        str.Length = str.MaximumLength = asciiz_to_unicode( nameW, name ) - sizeof(WCHAR);
+        str.Buffer = nameW;
+        if (NtDeleteValueKey( source->key, &str )) break;
+    }
 
     snprintf( buffer, sizeof(buffer), "System\\CurrentControlSet\\Control\\Video\\%s\\%04x", gpu->guid, source_index );
     hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, NULL );
