@@ -457,6 +457,13 @@ BOOL macdrv_ProcessEvents(DWORD mask)
         data->current_event->type != WINDOW_DRAG_BEGIN)
         event_mask = 0;  /* don't process nested events */
 
+#if defined(__x86_64__)
+    /* WINEMAC_PACE_FPS (d3dmetal_objc.m): a game's message pump, before the input that came
+       meanwhile is handled */
+    if (!data->current_event && (mask & QS_POSTMESSAGE))
+        macdrv_pace_pump();
+#endif
+
     while (macdrv_copy_event_from_queue(data->queue, event_mask, &event))
     {
         count++;
