@@ -1183,6 +1183,7 @@ static void switch_to_game_resolution(void)
     CFDictionaryRef options;
     CFArrayRef modes;
     double refresh, diff;
+    int score, best_score = -1;
     CFIndex i;
 
     if (!game_resolution_width || InterlockedExchange(&checked, 1) || !is_steam_game_process())
@@ -1190,9 +1191,8 @@ static void switch_to_game_resolution(void)
     if (!(current = CGDisplayCopyDisplayMode(display)))
         return;
     if (CGDisplayModeGetWidth(current) == game_resolution_width &&
-        CGDisplayModeGetHeight(current) == game_resolution_height &&
         CGDisplayModeGetPixelWidth(current) == game_resolution_width &&
-        CGDisplayModeGetPixelHeight(current) == game_resolution_height)
+        CGDisplayModeGetPixelHeight(current) == CGDisplayModeGetHeight(current))
     {
         CGDisplayModeRelease(current);
         return;
@@ -1206,23 +1206,29 @@ static void switch_to_game_resolution(void)
                                  &kCFTypeDictionaryValueCallBacks);
     modes = CGDisplayCopyAllDisplayModes(display, options);
     if (options) CFRelease(options);
+    /* the unscaled mode of that width: that height if there is one (1920x1080 on a TV),
+       else the display's own shape (1920x1200 on a MacBook's 16:10 display, which has
+       no 1920x1080); the desktop's refresh rate if it has it */
     for (i = 0; modes && i < CFArrayGetCount(modes); i++)
     {
         mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         if (CGDisplayModeGetWidth(mode) != game_resolution_width ||
-            CGDisplayModeGetHeight(mode) != game_resolution_height ||
             CGDisplayModeGetPixelWidth(mode) != game_resolution_width ||
-            CGDisplayModeGetPixelHeight(mode) != game_resolution_height ||
+            CGDisplayModeGetPixelHeight(mode) != CGDisplayModeGetHeight(mode) ||
             !display_mode_is_supported(mode) ||
             display_mode_bits_per_pixel(mode) != display_mode_bits_per_pixel(current))
             continue;
         diff = CGDisplayModeGetRefreshRate(mode) - refresh;
-        if (!best || (diff > -0.5 && diff < 0.5)) best = mode;
-        if (diff > -0.5 && diff < 0.5) break;
+        score = (CGDisplayModeGetHeight(mode) == game_resolution_height ? 2 : 0) + (diff > -0.5 && diff < 0.5 ? 1 : 0);
+        if (score > best_score)
+        {
+            best = mode;
+            best_score = score;
+        }
     }
 
     if (!best)
-        WARN("no unscaled %ux%u mode for GameResolution\n", game_resolution_width, game_resolution_height);
+        WARN("no unscaled mode %u wide for GameResolution\n", game_resolution_width);
     else
     {
         TRACE("switching to %zux%zu (%zux%zu pixels) @%.2f Hz for a game\n", CGDisplayModeGetWidth(best),
