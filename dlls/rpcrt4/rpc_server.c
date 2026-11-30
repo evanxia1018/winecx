@@ -686,8 +686,9 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
   }
   LeaveCriticalSection(&cps->cs);
 
-  if (res == 0 && !std_listen)
-      SetEvent(cps->server_ready_event);
+  /* also when the server thread can't go on: a thread waiting for it to make a state change
+     would wait forever */
+  SetEvent(cps->server_ready_event);
 
   TRACE("waiting for active connections to close\n");
 
@@ -700,6 +701,18 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
     EnterCriticalSection(&cps->cs);
   }
   LeaveCriticalSection(&cps->cs);
+
+  /* Unless RpcMgmtWaitServerListen took the handle to wait for this thread, forget it, so
+     that the next listen starts a server thread again. Kept, it made every later listen
+     wait forever for a server thread long gone (Steam's COM calls, after an RPC wait failed:
+     its main thread stuck, its window never opened again). */
+  EnterCriticalSection(&listen_cs);
+  if (cps->server_thread && GetThreadId(cps->server_thread) == GetCurrentThreadId())
+  {
+    CloseHandle(cps->server_thread);
+    cps->server_thread = NULL;
+  }
+  LeaveCriticalSection(&listen_cs);
 
   TRACE("done\n");
   return 0;
@@ -731,6 +744,14 @@ static RPC_STATUS RPCRT4_start_listen_protseq(RpcServerProtseq *ps, BOOL auto_li
 
   if (!ps->mgr_mutex) ps->mgr_mutex = CreateMutexW(NULL, FALSE, NULL);
   if (!ps->server_ready_event) ps->server_ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+  else
+  {
+    /* a server thread that ended on its own left it set; reset it while no state change is
+       being made, so the next one waits for the new thread */
+    WaitForSingleObject(ps->mgr_mutex, INFINITE);
+    ResetEvent(ps->server_ready_event);
+    ReleaseMutex(ps->mgr_mutex);
+  }
   ps->server_thread = CreateThread(NULL, 0, RPCRT4_server_thread, ps, 0, NULL);
   if (!ps->server_thread)
     status = RPC_S_OUT_OF_RESOURCES;
