@@ -68,6 +68,16 @@
     NSRect nonFullscreenFrame;
     NSTimeInterval enteredFullScreenTime;
 
+    /* WINEMAC_NATIVE_FULLSCREEN: in macOS's own full screen by this driver's doing
+       (-enterAutoFullScreen), with the window's style from before it */
+    BOOL autoFullScreen;
+    BOOL autoFullScreenScheduled;
+    BOOL autoFullScreenExiting;
+    BOOL autoFullScreenDeclined;
+    BOOL autoFullScreenHasExitRect;
+    NSUInteger autoFullScreenStyle;
+    NSRect autoFullScreenExitRect;
+
     int draggingPhase;
     NSPoint dragStartPosition;
     NSPoint dragWindowStartPosition;
@@ -99,6 +109,7 @@
 
     - (NSInteger) minimumLevelForActive:(BOOL)active;
     - (void) updateFullscreen;
+    - (void) scheduleAutoFullScreen;
 
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;

@@ -2511,6 +2511,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self updateFullscreenWindows];
         [self adjustWindowLevels:YES];
 
+        /* WINEMAC_NATIVE_FULLSCREEN: macOS's full screen only works for an active app */
+        for (NSWindow* window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]])
+                [(WineWindow*)window scheduleAutoFullScreen];
+        }
+
         if (beenActive)
             [self unminimizeWindowIfNoneVisible];
         beenActive = TRUE;

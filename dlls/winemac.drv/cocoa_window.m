@@ -109,6 +109,26 @@ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
 }
 
 
+/* WINEMAC_NATIVE_FULLSCREEN=1: a window covering a whole screen (a game's full screen
+ * window) goes into macOS's own full screen, a Space of its own, until it no longer
+ * covers the screen or is hidden. Only there does macOS run a variable refresh rate
+ * display (ProMotion, a TV with VRR) by the frames: a borderless window covering the
+ * screen keeps it on its fixed refresh (WWDC21 "Optimize for variable refresh rate
+ * displays": the app has to be in full screen mode). The window gets a title bar and
+ * resizing for that, as a borderless one in full screen keeps covering the notch of a
+ * MacBook's display and is still composited at the fixed refresh. */
+static BOOL native_fullscreen_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *value = getenv("WINEMAC_NATIVE_FULLSCREEN");
+        enabled = value && value[0] == '1';
+    }
+    return enabled;
+}
+
+
 /* We rely on the supposedly device-dependent modifier flags to distinguish the
    keys on the left side of the keyboard from those on the right.  Some event
    sources don't set those device-depdendent flags.  If we see a device-independent
@@ -984,6 +1004,7 @@ static inline BOOL stage_manager_enabled(void)
     - (BOOL) preventResizing
     {
         BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
+        if (autoFullScreen) return NO;
         return ([self styleMask] & NSWindowStyleMaskResizable) && (disabled || !resizable || preventForClipping);
     }
 
@@ -1030,9 +1051,10 @@ static inline BOOL stage_manager_enabled(void)
     {
         NSUInteger style = [self styleMask];
 
-        if (behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
-            style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
-            !(self.parentWindow || self.latentParentWindow))
+        if (autoFullScreen ||
+            (behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
+             style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
+             !(self.parentWindow || self.latentParentWindow)))
         {
             behavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             behavior &= ~NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -1061,6 +1083,16 @@ static inline BOOL stage_manager_enabled(void)
         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
 
         self.preventsAppActivation = wf->prevents_app_activation;
+
+        if (autoFullScreen)
+        {
+            /* the style for after the full screen; it keeps its title bar until then */
+            autoFullScreenStyle = style_mask_for_features(wf) | (autoFullScreenStyle & ~usedStyles);
+            resizable = wf->resizable;
+            [self adjustFeaturesForState];
+            [self setHasShadow:wf->shadow];
+            return;
+        }
 
         if (newStyle != currentStyle)
         {
@@ -1726,6 +1758,8 @@ static inline BOOL stage_manager_enabled(void)
 
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
+
+            [self scheduleAutoFullScreen];
         }
     }
 
@@ -1738,8 +1772,12 @@ static inline BOOL stage_manager_enabled(void)
         [self endWindowDragging];
         [controller windowWillOrderOut:self];
 
-        if (enteringFullScreen || exitingFullScreen)
+        if (enteringFullScreen || exitingFullScreen ||
+            (autoFullScreen && ([self styleMask] & NSWindowStyleMaskFullScreen)))
         {
+            /* out of the full screen Space first; ordered out when that's done */
+            if (!enteringFullScreen && !exitingFullScreen)
+                [self exitAutoFullScreen];
             pendingOrderOut = TRUE;
             [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
                                              event_mask_for_type(WINDOW_GOT_FOCUS) |
@@ -1802,6 +1840,82 @@ static inline BOOL stage_manager_enabled(void)
 
             [controller adjustWindowLevels];
         }
+
+        if (nowFullscreen)
+            [self scheduleAutoFullScreen];
+        else if (!autoFullScreen && !([self styleMask] & NSWindowStyleMaskFullScreen))
+            autoFullScreenDeclined = FALSE;
+    }
+
+    /* WINEMAC_NATIVE_FULLSCREEN (native_fullscreen_enabled()): into macOS's own full
+       screen once the window covers a screen and is shown, unless the user left it */
+    - (void) scheduleAutoFullScreen
+    {
+        if (!native_fullscreen_enabled() || autoFullScreen || autoFullScreenScheduled ||
+            autoFullScreenDeclined || !fullscreen)
+            return;
+        autoFullScreenScheduled = TRUE;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            autoFullScreenScheduled = FALSE;
+            [self enterAutoFullScreen];
+        });
+    }
+
+    - (void) enterAutoFullScreen
+    {
+        NSUInteger style = [self styleMask];
+
+        if (autoFullScreen || autoFullScreenDeclined || !fullscreen || (style & NSWindowStyleMaskFullScreen) ||
+            ![self isVisible] || [self isMiniaturized] || enteringFullScreen || exitingFullScreen ||
+            pendingOrderOut || self.parentWindow || self.latentParentWindow || self.disabled)
+            return;
+        /* macOS fails the full screen for a window of an app in the background: again
+           in a moment, until the app is active (the user switched to the game) */
+        if (![NSApp isActive])
+        {
+            [self performSelector:@selector(scheduleAutoFullScreen) withObject:nil afterDelay:0.5];
+            return;
+        }
+
+        autoFullScreen = TRUE;
+        autoFullScreenHasExitRect = FALSE;
+        autoFullScreenStyle = style;
+        /* the frame stays, the content loses the title bar's height for a moment:
+           Windows isn't told */
+        ignore_windowResize = TRUE;
+        [self setStyleMask:style | NSWindowStyleMaskTitled | NSWindowStyleMaskResizable];
+        ignore_windowResize = FALSE;
+        if ([[self contentView] acceptsFirstResponder])
+            [self makeFirstResponder:[self contentView]];
+        [self adjustFullScreenBehavior:[self collectionBehavior]];
+        [self adjustFeaturesForState];
+        [super toggleFullScreen:nil];
+    }
+
+    - (void) exitAutoFullScreen
+    {
+        if (!autoFullScreen || enteringFullScreen || exitingFullScreen) return;
+        if ([self styleMask] & NSWindowStyleMaskFullScreen)
+        {
+            autoFullScreenExiting = TRUE;
+            [super toggleFullScreen:nil];
+        }
+        else
+            [self endAutoFullScreen];
+    }
+
+    /* back to the window's own style, its frame kept */
+    - (void) endAutoFullScreen
+    {
+        autoFullScreen = FALSE;
+        autoFullScreenExiting = FALSE;
+        ignore_windowResize = TRUE;
+        [self setStyleMask:autoFullScreenStyle & ~NSWindowStyleMaskFullScreen];
+        ignore_windowResize = FALSE;
+        if ([[self contentView] acceptsFirstResponder])
+            [self makeFirstResponder:[self contentView]];
+        [self adjustFullScreenBehavior:[self collectionBehavior]];
+        [self adjustFeaturesForState];
     }
 
     - (void) setFrameAndWineFrame:(NSRect)frame
@@ -1841,6 +1955,18 @@ static inline BOOL stage_manager_enabled(void)
            in the queue. */
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_FRAME_CHANGED)
                                forWindow:self];
+
+        if (autoFullScreen && !NSIsEmptyRect(contentRect))
+        {
+            /* macOS's full screen sets the frame while it lasts; a frame not covering
+               the screen ends it, and the window gets that frame afterwards */
+            if (screen_covered_by_rect(contentRect, [NSScreen screens]))
+                return;
+            autoFullScreenExitRect = contentRect;
+            autoFullScreenHasExitRect = TRUE;
+            [self exitAutoFullScreen];
+            return;
+        }
 
         if (!NSIsEmptyRect(contentRect))
         {
@@ -2774,6 +2900,8 @@ static inline BOOL stage_manager_enabled(void)
         macdrv_query* query;
         NSSize size;
 
+        if (autoFullScreen) return proposedSize;
+
         query = macdrv_create_query();
         query->type = QUERY_MIN_MAX_INFO;
         query->window = [self retain];
@@ -2798,6 +2926,7 @@ static inline BOOL stage_manager_enabled(void)
         /* CrossOver Hack #18896: don't return here based on causing_becomeKeyWindow */
 
         [controller windowGotFocus:self];
+        [self scheduleAutoFullScreen];
     }
 
     - (void)windowDidDeminiaturize:(NSNotification *)notification
@@ -2838,17 +2967,39 @@ static inline BOOL stage_manager_enabled(void)
         }
     }
 
+    - (NSApplicationPresentationOptions) window:(NSWindow*)window
+          willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
+    {
+        /* a game: no menu bar or Dock sliding in at the screen's edges */
+        if (autoFullScreen)
+            return (proposedOptions & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+                   NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        return proposedOptions;
+    }
+
     - (void) windowDidEnterFullScreen:(NSNotification*)notification
     {
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
         if (pendingOrderOut)
             [self doOrderOut];
+        else if (autoFullScreen && autoFullScreenHasExitRect)
+            [self exitAutoFullScreen];
+        else if (autoFullScreen)
+            [self windowDidResize:nil skipSizeMove:TRUE];
     }
 
     - (void) windowDidExitFullScreen:(NSNotification*)notification
     {
         exitingFullScreen = FALSE;
+        if (autoFullScreen)
+        {
+            if (!autoFullScreenExiting)
+                autoFullScreenDeclined = TRUE; /* the user left it: not again while it covers the screen */
+            [self endAutoFullScreen];
+            nonFullscreenFrame = [[self class] frameRectForContentRect:autoFullScreenExitRect styleMask:[self styleMask]];
+            autoFullScreenHasExitRect = FALSE;
+        }
         [self setFrameAndWineFrame:nonFullscreenFrame];
         [self windowDidResize:nil];
         if (pendingOrderOut)
@@ -2859,6 +3010,8 @@ static inline BOOL stage_manager_enabled(void)
     {
         enteringFullScreen = FALSE;
         enteredFullScreenTime = 0;
+        if (autoFullScreen)
+            [self endAutoFullScreen];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -2866,6 +3019,9 @@ static inline BOOL stage_manager_enabled(void)
     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
     {
         exitingFullScreen = FALSE;
+        /* stays as it is; ordering out closes it as any window in full screen */
+        autoFullScreen = FALSE;
+        autoFullScreenExiting = FALSE;
         [self windowDidResize:nil];
         if (pendingOrderOut)
             [self doOrderOut];
@@ -2991,6 +3147,15 @@ static inline BOOL stage_manager_enabled(void)
     - (void) windowWillExitFullScreen:(NSNotification*)notification
     {
         exitingFullScreen = TRUE;
+        if (autoFullScreen)
+        {
+            /* the content afterwards: what Windows asked for, else the frame from before,
+               which had no title bar */
+            if (!autoFullScreenHasExitRect)
+                autoFullScreenExitRect = [[self class] contentRectForFrameRect:nonFullscreenFrame styleMask:autoFullScreenStyle];
+            nonFullscreenFrame = [[self class] frameRectForContentRect:autoFullScreenExitRect
+                                                            styleMask:[self styleMask] & ~NSWindowStyleMaskFullScreen];
+        }
         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
     }
 
