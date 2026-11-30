@@ -886,6 +886,10 @@ static inline BOOL stage_manager_enabled(void)
     {
         CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
         layer.device = _device;
+        /* Like the view (isOpaque). macOS shows a drawable direct to the display, without
+           compositing it first (a refresh or more of latency), only from an opaque layer of
+           a window in full screen (Apple's "Managing your game window for Metal in macOS"). */
+        layer.opaque = YES;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
