@@ -952,7 +952,9 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
                     monitors = realloc_monitors;
                 }
 
-                if (j == 0)
+                /* the primary screen's own display, not a display mirroring it: games see the
+                   first monitor as the one they run on (its EDID, name, HDR) */
+                if (j == 0 && screen_displayID == display_ids[i])
                     primary_index = monitor_count;
 
                 monitors[monitor_count].id = display_ids[i];
@@ -994,6 +996,23 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
         tmp = monitors[0];
         monitors[0] = monitors[primary_index];
         monitors[primary_index] = tmp;
+    }
+
+    if (getenv("WINEMAC_LOG_SCREENS"))
+    {
+        NSMutableString *log = [NSMutableString stringWithFormat:@"winemac screens: pid %d %s thread, adapter %u, CG:",
+                                getpid(), [NSThread isMainThread] ? "main" : "other", adapter_id];
+        for (i = 0; i < display_id_count; i++)
+            [log appendFormat:@" %u%s%s", display_ids[i], CGDisplayIsMain(display_ids[i]) ? "*" : "",
+                 CGDisplayMirrorsDisplay(display_ids[i]) ? "m" : ""];
+        [log appendString:@", NSScreen:"];
+        for (j = 0; j < screens.count; j++)
+            [log appendFormat:@" %@(%@)", [screens[j] deviceDescription][@"NSScreenNumber"],
+                 NSStringFromRect(screens[j].frame)];
+        [log appendFormat:@", monitors %d:", monitor_count];
+        for (i = 0; i < monitor_count; i++)
+            [log appendFormat:@" %u(%@)", monitors[i].id, NSStringFromRect(NSRectFromCGRect(monitors[i].rc_monitor))];
+        fprintf(stderr, "%s\n", log.UTF8String);
     }
 
     *new_monitors = monitors;
