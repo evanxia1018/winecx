@@ -90,6 +90,27 @@
  * (D3DM_MAX_FPS=45 for 40: no two frames less than 22 ms apart, so never two refreshes;
  * or a D3D sync interval of 3), with the game's own limiter off and VSync on.
  *
+ * WINEMAC_PACE_QUEUE=K (without WINEMAC_PACE_FPS): no frame rate and no display deadline,
+ * only no more than K frames in flight, as NVIDIA Reflex and DXGI's maximum frame latency
+ * do on Windows. A game limited by its GPU otherwise runs its CPU side as far ahead as its
+ * own queues let it: The Witcher 3 (D3DMetal, uncapped, ~20 ms of GPU work a frame)
+ * started each frame with 4.4-4.8 frames between it and the screen, 28-47 ms from a
+ * frame's start (input read) to its present and 11 ms more waiting behind the frame before
+ * on the GPU, 63-81 ms from input to screen. D3DMetal has no frame latency setting and its
+ * NVAPI stubs Reflex's sleep. So a frame's first pump (as above) waits until the GPU has
+ * done frame id - K, counted the same way, and no longer than 1.5 GPU frames: with K = 2
+ * the frame before keeps the GPU busy while this one is prepared (K = 1 would leave it
+ * idle for the game's CPU side of each frame, 12.7 ms in The Witcher 3: ~30 fps). The
+ * counts are lined up without draining (this frame shows as the next drawable) and counted
+ * again when the GPU's queue at a frame's start shows they are a start off. Measured on the
+ * MacBook's display at the user's saves, 3 runs each, input to screen and fps: The Witcher
+ * 3 74-78 -> 53-60 ms (start to screen 63 -> 42 ms), 50-53 fps both; Black Myth: Wukong
+ * 111-118 -> 94-95 ms, 44 fps both. The price is the queue that hid stalls of the game's
+ * CPU side: Wukong's 70-120 ms streaming stalls now show (frames over 50 ms 1 in 8,500 ->
+ * 1 in 2,400). A game that pumps twice a frame, more than 2 ms apart, would be counted
+ * wrong all the time: check a game's log first. WINEMAC_PACE_LOG=1 prints the waits and
+ * the time from start to screen every 2 s.
+ *
  * WINEMAC_PACE_LOG=1 prints the pacing every 2 s, 2 also every frame (pump, start,
  * present, gpu done, shown), 3 every pump with its flags; WINEMAC_PACE_DRY=1 measures and
  * logs without holding the game; WINEMAC_PACE_SPIN=1 spins instead of sleeping in the hold.
@@ -97,7 +118,9 @@
 static struct
 {
     pthread_mutex_t lock;
+    pthread_cond_t gpu_cond;    /* signalled when a frame's GPU work is done */
     double fps;                 /* 0: off */
+    int queue;                  /* WINEMAC_PACE_QUEUE: frames in flight, 0: off */
     int dry, log, spin;
     double period;              /* the display's refresh period, s */
     int beats;                  /* refreshes per frame */
@@ -119,6 +142,11 @@ static struct
     double presented[64];       /* when frame id % 64 asked for its drawable */
     double gpu_done[64];        /* when frame gpu_done_id[id % 64]'s GPU work was done */
     uint64_t gpu_done_id[64];
+    uint64_t gpu_done_max;      /* the latest frame whose GPU work is done */
+    double gpu_done_time;       /* when */
+    double gpu_frame;           /* average time between frames' GPU work done, s */
+    int queue_timeouts;         /* frames in a row that waited for the GPU as long as allowed */
+    int run_ahead, run_behind;  /* WINEMAC_PACE_QUEUE: starts in a row that look counted one ahead / behind */
     double slack[128];          /* from GPU work done to refresh, of the latest frames on time */
     unsigned int slacks;
     uint64_t held_id;           /* the frame being held, 0 if none */
@@ -129,7 +157,8 @@ static struct
     int have_thread;
     double log_time, log_latency, log_wait, log_ahead, log_drain_time;
     unsigned int log_frames, log_late, log_late_held, log_late_shown, log_held, log_free, log_drains, log_realigned;
-} pacer = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    unsigned int log_timeouts;
+} pacer = { .lock = PTHREAD_MUTEX_INITIALIZER, .gpu_cond = PTHREAD_COND_INITIALIZER };
 
 static pthread_once_t pacer_once = PTHREAD_ONCE_INIT;
 
@@ -170,6 +199,9 @@ static void pacer_init(void)
     const char *s = getenv("WINEMAC_PACE_FPS");
     pacer.fps = s ? strtod(s, NULL) : 0;
     if (!(pacer.fps >= 1 && pacer.fps <= 1000)) pacer.fps = 0;
+    s = getenv("WINEMAC_PACE_QUEUE");
+    pacer.queue = s && !pacer.fps ? atoi(s) : 0;
+    if (pacer.queue < 1 || pacer.queue > 4) pacer.queue = 0;
     s = getenv("WINEMAC_PACE_LOG");
     pacer.log = s ? atoi(s) : 0;
     s = getenv("WINEMAC_PACE_DRY");
@@ -186,14 +218,39 @@ static void pacer_init(void)
 static BOOL pacer_enabled(void)
 {
     pthread_once(&pacer_once, pacer_init);
-    return pacer.fps > 0;
+    return pacer.fps > 0 || pacer.queue > 0;
 }
 
 /* lock held */
 static void pacer_set_beats(void)
 {
-    long beats = lround(1.0 / (pacer.period * pacer.fps));
+    long beats = pacer.fps ? lround(1.0 / (pacer.period * pacer.fps)) : 1;
     pacer.beats = beats < 1 ? 1 : beats;
+}
+
+/* lock held: frame start id + by (1 or -1) shows as drawable id: number the starts as
+   their drawables */
+static void pacer_recount(int by)
+{
+    int i;
+
+    if (by > 0)
+        for (i = 0; i < 63; i++)
+        {
+            uint64_t k = pacer.starts - 63 + i;
+            pacer.release[k % 64] = pacer.release[(k + 1) % 64];
+            pacer.was_held[k % 64] = pacer.was_held[(k + 1) % 64];
+        }
+    else
+        for (i = 0; i < 63; i++)
+        {
+            uint64_t k = pacer.starts + 1 - i;
+            pacer.release[k % 64] = pacer.release[(k - 1) % 64];
+            pacer.was_held[k % 64] = pacer.was_held[(k - 1) % 64];
+        }
+    pacer.starts -= by;
+    if (pacer.held_id) pacer.held_id -= by;
+    pacer.log_realigned++;
 }
 
 /* lock held. Frames are counted twice, by their starts and by their drawables, and the
@@ -212,7 +269,7 @@ static void pacer_realign(uint64_t id)
     int best = 0, off, i, j;
     double med[3], frame = pacer.beats * pacer.period;
 
-    if (!pacer.in_step || pacer.unpaced || id < pacer.first_id + n + 2 || pacer.starts < id) return;
+    if (!pacer.fps || !pacer.in_step || pacer.unpaced || id < pacer.first_id + n + 2 || pacer.starts < id) return;
     /* only while frames are held: frames let run start as soon as the one before is done,
        and a drawable can come after the next frame's start */
     for (i = 0; i < n; i++) if (!pacer.was_held[(pacer.starts - i) % 64]) return;
@@ -237,28 +294,21 @@ static void pacer_realign(uint64_t id)
         if (med[off + 1] > 0 && (best == 2 || med[off + 1] < med[best + 1])) best = off;
     if (best == 2 || !best || med[best + 1] > 0.6 * frame || (med[1] > 0 && med[1] - med[best + 1] < 0.4 * frame)) return;
 
-    /* frame start id + best shows as drawable id: number the starts as their drawables */
-    if (best > 0)
-        for (i = 0; i < 63; i++)
-        {
-            uint64_t k = pacer.starts - 63 + i;
-            pacer.release[k % 64] = pacer.release[(k + 1) % 64];
-            pacer.was_held[k % 64] = pacer.was_held[(k + 1) % 64];
-        }
-    else
-        for (i = 0; i < 63; i++)
-        {
-            uint64_t k = pacer.starts + 1 - i;
-            pacer.release[k % 64] = pacer.release[(k - 1) % 64];
-            pacer.was_held[k % 64] = pacer.was_held[(k - 1) % 64];
-        }
-    pacer.starts -= best;
-    if (pacer.held_id) pacer.held_id -= best;
+    pacer_recount(best);
     pacer.lead = fmin(fmax(pacer.lead - best * frame, -3 * frame), pacer_max_lead(frame));
-    pacer.log_realigned++;
     if (pacer.log >= 2)
         fprintf(stderr, "winemac pace: frame starts recounted by %d (start to drawable %.1f / %.1f / %.1f ms)\n",
                 -best, med[0] * 1000, med[1] * 1000, med[2] * 1000);
+}
+
+/* lock held. WINEMAC_PACE_QUEUE: the frame whose GPU work frame id waits for, K before it.
+   Also when that frame isn't presented yet (the game's CPU side is late with it): then the
+   hold times out. Not holding a frame start then let The Witcher 3's main thread pump again
+   while it waited for its render thread, every 5 ms, and each pump counted as a frame start
+   ran the counts further ahead (19% of frames over 25 ms). */
+static uint64_t queue_need(uint64_t id)
+{
+    return id > (uint64_t)pacer.queue ? id - pacer.queue : 0;
 }
 
 /* A drawable is being asked for: a frame is being presented. Returns its id. */
@@ -328,7 +378,7 @@ static void pacer_presented(uint64_t id, double t)
                 frame = pacer.beats * pacer.period;
             }
             /* one frame after the other: late if it stayed a refresh longer */
-            if (id == pacer.shown_id + 1 && id != pacer.first_id)
+            if (pacer.fps && id == pacer.shown_id + 1 && id != pacer.first_id)
             {
                 double done = pacer.gpu_done_id[id % 64] == id ? pacer.gpu_done[id % 64] : 0;
                 /* time from its GPU work done to its refresh */
@@ -376,7 +426,15 @@ static void pacer_presented(uint64_t id, double t)
 
         if (pacer.log && t - pacer.log_time >= 2)
         {
-            if (pacer.log_time)
+            if (pacer.log_time && pacer.queue)
+                fprintf(stderr, "winemac pace: queue %d%s, GPU frame %.1f ms, %u held (%.1f ms), %u not, %u timed out, "
+                        "%.2f frames ahead of the screen at start, start to screen %.1f ms, %u drains (%.0f ms)\n",
+                        pacer.queue, pacer.dry ? " (dry run)" : "", pacer.gpu_frame * 1000, pacer.log_held,
+                        pacer.log_held ? pacer.log_wait * 1000 / pacer.log_held : 0, pacer.log_free, pacer.log_timeouts,
+                        pacer.log_held + pacer.log_free ? pacer.log_ahead / (pacer.log_held + pacer.log_free) : 0,
+                        pacer.log_frames ? pacer.log_latency * 1000 / pacer.log_frames : 0, pacer.log_drains,
+                        pacer.log_drain_time * 1000);
+            else if (pacer.log_time)
                 fprintf(stderr, "winemac pace: %.0f fps on %.3f ms x%d%s, lead %.1f ms, %u late (%u held, %u after the GPU), %u held (%.1f ms), "
                         "%u not, %.2f frames ahead of the screen at start, start to screen %.1f ms, %u drains (%.0f ms), %u recounts\n",
                         pacer.fps, pacer.period * 1000, pacer.beats, pacer.dry ? " (dry run)" : "", pacer.lead * 1000,
@@ -387,7 +445,7 @@ static void pacer_presented(uint64_t id, double t)
             pacer.log_time = t;
             pacer.log_latency = pacer.log_wait = pacer.log_ahead = pacer.log_drain_time = 0;
             pacer.log_frames = pacer.log_late = pacer.log_late_held = pacer.log_held = pacer.log_free = pacer.log_drains = 0;
-            pacer.log_realigned = pacer.log_late_shown = 0;
+            pacer.log_realigned = pacer.log_late_shown = pacer.log_timeouts = 0;
         }
     }
     pthread_mutex_unlock(&pacer.lock);
@@ -446,6 +504,18 @@ void macdrv_pace_pump(unsigned int flags)
            that isn't a frame) */
         if (pacer.presents >= id || pacer.presents + 4 < id) pacer.in_step = 0;
     }
+    if (!pacer.in_step && pacer.queue)
+    {
+        /* WINEMAC_PACE_QUEUE: no drain (holding the game up to 0.5 s each time, over and
+           over in The Witcher 3's menus at 130 fps, where a frame's drawable comes after the
+           next frame starts): this frame shows as the next drawable. If one is still on its
+           way, or a start is counted that wasn't one, the GPU's queue below tells */
+        id = pacer.starts = pacer.presents + 1;
+        pacer.first_id = id;
+        pacer.in_step = 1;
+        pacer.run_ahead = pacer.run_behind = 0;
+        pacer.log_drains++;
+    }
     if (!pacer.in_step)
     {
         double start = now;
@@ -482,6 +552,83 @@ void macdrv_pace_pump(unsigned int flags)
         if (pacer.log >= 2)
             fprintf(stderr, "winemac pace: %.3f start %llu after %.1f ms draining\n", log_ms(now),
                     (unsigned long long)id, (now - start) * 1000);
+        return;
+    }
+    if (pacer.queue)
+    {
+        /* WINEMAC_PACE_QUEUE: until frame id - K's GPU work is done, while frames' GPU work is
+           seen to be done (and for 1.5 GPU frames at most); handle sent messages meanwhile, as
+           below. Four waits in a row that ran out: the counts may be out of step, line them up
+           again */
+        uint64_t need = queue_need(id);
+        double limit = now + fmin(fmax(1.5 * pacer.gpu_frame, 0.004), 0.1), started = now;
+        BOOL gate = !pacer.dry && pacer.gpu_done_max && now - pacer.gpu_done_time < 0.5, timed_out = FALSE;
+
+        if (pacer.shown_id && id > pacer.shown_id) pacer.log_ahead += id - pacer.shown_id;
+        pacer.held_id = id;
+        pacer.was_held[id % 64] = gate && pacer.gpu_done_max < need;
+        while (gate && pacer.gpu_done_max < (need = queue_need(pacer.held_id)))
+        {
+            struct timespec ts = { 0, 0 };
+
+            if ((now = host_seconds()) >= limit)
+            {
+                timed_out = TRUE;
+                break;
+            }
+            ts.tv_nsec = (long)(fmin(limit - now, 0.0005) * 1e9);
+            pthread_cond_timedwait_relative_np(&pacer.gpu_cond, &pacer.lock, &ts);
+            pthread_mutex_unlock(&pacer.lock);
+            macdrv_pace_process_sent();
+            pthread_mutex_lock(&pacer.lock);
+        }
+        now = host_seconds();
+        if (pacer.was_held[pacer.held_id % 64]) pacer.log_held++;
+        else pacer.log_free++;
+        pacer.log_wait += now - started;
+        if (timed_out)
+        {
+            pacer.log_timeouts++;
+            if (++pacer.queue_timeouts >= 4)
+            {
+                pacer.in_step = 0;
+                pacer.queue_timeouts = 0;
+            }
+        }
+        else pacer.queue_timeouts = 0;
+        /* The GPU's queue when this frame starts: presented frames whose GPU work isn't done.
+           Counted right it is K - 1 (with K = 2 the GPU works on the frame before while this
+           one is prepared). 0 twice in a row after waiting: frames are counted a start ahead
+           (a start was counted that wasn't a frame: The Witcher 3's main thread pumps while it
+           waits for its render thread, which stalled for 60 ms), each frame waits for the one
+           just before it, and the GPU idles in between: 30 ms frames instead of 20 (at first
+           the GPU even clocked down, to 14 fps). K or more four times in a row without a time
+           out: counted a start behind (Black Myth: Wukong after a 118 ms stall of its own),
+           and frames aren't held at all. Count the starts again. Waits that time out don't
+           count: the frame waited for was late on the CPU side (a stall). */
+        {
+            uint64_t q = pacer.presents - pacer.gpu_done_max;
+            BOOL held = pacer.was_held[pacer.held_id % 64];
+
+            pacer.run_ahead = held && !timed_out && !q ? pacer.run_ahead + 1 : 0;
+            pacer.run_behind = gate && !timed_out && q >= (uint64_t)pacer.queue ? pacer.run_behind + 1 : 0;
+            if (pacer.run_ahead >= 2 || pacer.run_behind >= 4)
+            {
+                int by = pacer.run_ahead >= 2 ? 1 : -1;
+                pacer_recount(by);
+                pacer.run_ahead = pacer.run_behind = 0;
+                if (pacer.log) fprintf(stderr, "winemac pace: frame starts recounted by %d (gpu queue %llu)\n",
+                                       -by, (unsigned long long)q);
+            }
+        }
+        pacer.released = pacer.pumped = pacer.release[pacer.held_id % 64] = now;
+        id = pacer.held_id;
+        pacer.held_id = 0;
+        pthread_mutex_unlock(&pacer.lock);
+        if (pacer.log >= 2)
+            fprintf(stderr, "winemac pace: %.3f start %llu, waited %.2f ms for gpu done %llu%s\n", log_ms(now),
+                    (unsigned long long)id, (now - started) * 1000, (unsigned long long)need,
+                    timed_out ? ", timed out" : "");
         return;
     }
     if (pacer.shown_id && now - pacer.shown_time < 0.5 && id > pacer.shown_id && !pacer.unpaced)
@@ -758,6 +905,15 @@ static void pacer_gpu_done(uint64_t id, double t)
     pthread_mutex_lock(&pacer.lock);
     pacer.gpu_done[id % 64] = t;
     pacer.gpu_done_id[id % 64] = id;
+    if (id > pacer.gpu_done_max)
+    {
+        double iv = t - pacer.gpu_done_time;
+        if (id == pacer.gpu_done_max + 1 && pacer.gpu_done_time && iv > 0 && iv < 0.25)
+            pacer.gpu_frame = pacer.gpu_frame ? pacer.gpu_frame + (iv - pacer.gpu_frame) * 0.1 : iv;
+        pacer.gpu_done_max = id;
+        pacer.gpu_done_time = t;
+        pthread_cond_broadcast(&pacer.gpu_cond);
+    }
     pthread_mutex_unlock(&pacer.lock);
     if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f gpu done %llu\n", log_ms(t), (unsigned long long)id);
 }
