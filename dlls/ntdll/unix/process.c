@@ -25,6 +25,7 @@
 
 #include "config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -837,19 +838,31 @@ static BOOL is_unix_console_handle( HANDLE handle )
 
 
 /***********************************************************************
- *           exe_name_in_list
+ *           exe_in_list
  *
- * Whether name is in a comma-separated list of exe names (case-insensitive).
+ * Whether the exe at path is in a comma-separated list (case-insensitive). An
+ * entry is an exe name or the end of its path ("a\b.exe" or "a/b.exe"), which
+ * tells apart exes of the same name in other folders, e.g. a game and its
+ * launcher.
  */
-static BOOL exe_name_in_list( const char *list, const char *name )
+static BOOL exe_in_list( const char *list, const char *path )
 {
-    size_t len = strlen( name );
-    const char *p, *end;
+    size_t path_len = strlen( path ), len, i;
+    const char *p, *end, *tail;
 
-    for (p = list; p && *p && len; p = end ? end + 1 : NULL)
+    for (p = list; p && *p; p = end ? end + 1 : NULL)
     {
         end = strchr( p, ',' );
-        if ((size_t)((end ? end : p + strlen( p )) - p) == len && !strncasecmp( p, name, len )) return TRUE;
+        len = (end ? end : p + strlen( p )) - p;
+        if (!len || len > path_len) continue;
+        tail = path + path_len - len;
+        if (tail > path && tail[-1] != '\\' && tail[-1] != '/') continue;
+        for (i = 0; i < len; i++)
+        {
+            char a = tail[i] == '/' ? '\\' : tail[i], b = p[i] == '/' ? '\\' : p[i];
+            if (tolower( (unsigned char)a ) != tolower( (unsigned char)b )) break;
+        }
+        if (i == len) return TRUE;
     }
     return FALSE;
 }
@@ -859,10 +872,10 @@ static BOOL exe_name_in_list( const char *list, const char *name )
  *           apply_exe_env
  *
  * Applies the entries of spec that name this exe ("a.exe,b.exe:VAR=value
- * VAR2=value"), entries separated by any of seps; blank entries and entries
- * starting with '#' are skipped. Modifies spec.
+ * VAR2=value", see exe_in_list), entries separated by any of seps; blank
+ * entries and entries starting with '#' are skipped. Modifies spec.
  */
-static void apply_exe_env( char *spec, const char *seps, const char *name )
+static void apply_exe_env( char *spec, const char *seps, const char *path )
 {
     char *entry, *var, *colon, *save1, *save2;
 
@@ -871,7 +884,7 @@ static void apply_exe_env( char *spec, const char *seps, const char *name )
         while (*entry == ' ' || *entry == '\t') entry++;
         if (*entry == '#' || !(colon = strchr( entry, ':' ))) continue;
         *colon = 0;
-        if (!exe_name_in_list( entry, name )) continue;
+        if (!exe_in_list( entry, path )) continue;
         for (var = strtok_r( colon + 1, " \t", &save2 ); var; var = strtok_r( NULL, " \t", &save2 ))
             if (strchr( var, '=' )) putenv( strdup( var ) );
     }
@@ -975,10 +988,10 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 }
             }
 
-            /* Per-image environment, chosen by exe name (comma-separated lists),
+            /* Per-image environment, chosen by exe name or path end (exe_in_list),
                because some settings only take effect if present at startup. */
             {
-                const char *name = image_path_name_a ? image_path_name_a : "", *p;
+                const char *path = image_path_name_a ? image_path_name_a : "", *name = path, *p;
                 const char *d3dmetal_dir = getenv( "WINE_D3DMETAL_DIR" );
 
                 if ((p = strrchr( name, '\\' ))) name = p + 1;
@@ -987,13 +1000,13 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 /* WINE_METAL_HUD_EXCLUDE: drop MTL_HUD_ENABLED (Apple's Metal Performance
                    HUD), e.g. for a launcher's own UI, while games keep it. Setting it later
                    in the new process is too late for Metal to pick it up. */
-                if (getenv( "MTL_HUD_ENABLED" ) && exe_name_in_list( getenv( "WINE_METAL_HUD_EXCLUDE" ), name ))
+                if (getenv( "MTL_HUD_ENABLED" ) && exe_in_list( getenv( "WINE_METAL_HUD_EXCLUDE" ), path ))
                     unsetenv( "MTL_HUD_ENABLED" );
 
                 /* WINE_D3DMETAL_EXES: run these with Apple's D3DMetal (Direct3D 12) from
                    WINE_D3DMETAL_DIR, whose DLLs are then found before Wine's own. Other
                    processes keep the default d3d11/dxgi (e.g. DXMT). */
-                if (d3dmetal_dir && *d3dmetal_dir && exe_name_in_list( getenv( "WINE_D3DMETAL_EXES" ), name ))
+                if (d3dmetal_dir && *d3dmetal_dir && exe_in_list( getenv( "WINE_D3DMETAL_EXES" ), path ))
                 {
                     const char *prepend = getenv( "WINEDLLPATH_PREPEND" );
                     char *value;
@@ -1011,7 +1024,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 {
                     char *spec = strdup( p );
 
-                    if (spec) apply_exe_env( spec, ";", name );
+                    if (spec) apply_exe_env( spec, ";", path );
                     free( spec );
                 }
 
@@ -1031,7 +1044,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                         if (len > 0)
                         {
                             buf[len] = 0;
-                            apply_exe_env( buf, "\r\n", name );
+                            apply_exe_env( buf, "\r\n", path );
                         }
                         free( buf );
                         close( fd );
