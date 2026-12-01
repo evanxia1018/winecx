@@ -1063,6 +1063,11 @@ static void add_dynamic_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
 
     /* CW HACK 20810: Set this environment variable so PE code can look for it. */
     if (wow64_using_32bit_prefix) append_envA( env, pos, size, "WINEWOW6432BPREFIXMODE", "1" );
+
+    /* WINE_HIDE_WINE_EXPORTS (see is_hidden_export in the PE loader) follows the
+       process's own Unix environment, where WINE_EXE_ENV sets variables for some
+       exes only, rather than the Windows one inherited from the parent process. */
+    append_envA( env, pos, size, "WINE_HIDE_WINE_EXPORTS", getenv( "WINE_HIDE_WINE_EXPORTS" ) );
 }
 
 

@@ -87,6 +87,11 @@ extern void locale_init(void);
 extern void init_user_process_params(void);
 extern ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid );
 
+/* version */
+extern const char * CDECL wine_get_version(void);
+extern const char * CDECL wine_get_build_id(void);
+extern void CDECL wine_get_host_version( const char **sysname, const char **release );
+
 /* module handling */
 extern FARPROC RELAY_GetProcAddress( HMODULE module, const IMAGE_EXPORT_DIRECTORY *exports,
                                      DWORD exp_size, FARPROC proc, DWORD ordinal, const WCHAR *user );

@@ -89,6 +89,7 @@ static const WCHAR system_path[] = L"C:\\windows\\system32;C:\\windows\\system;C
 
 static BOOL is_prefix_bootstrap;  /* are we bootstrapping the prefix? */
 static BOOL wow64_using_32bit_prefix;  /* are we using a 32-bit-only prefix in wow64 mode? */
+static BOOL hide_wine_exports;  /* hide Wine's version exports from GetProcAddress? */
 static BOOL imports_fixup_done = FALSE;  /* set once the imports have been fixed up, before attaching them */
 static BOOL process_detaching = FALSE;  /* set on process detach to avoid deadlocks with thread detach */
 static int free_lib_count;   /* recursion depth of LdrUnloadDll calls */
@@ -1029,6 +1030,25 @@ static FARPROC find_forwarded_export( HMODULE module, const char *forward, LPCWS
 
 
 /*************************************************************************
+ *		is_hidden_export
+ *
+ * Whether GetProcAddress should not find proc: Wine's version exports, when
+ * WINE_HIDE_WINE_EXPORTS is set for the process (see load_global_options).
+ * Some programs look these up to tell whether they run on Wine and then
+ * leave features out, e.g. The Witcher 3 5.x, and NVIDIA's Streamline and
+ * NVAPI libraries in it, look up wine_get_version. The same exports as
+ * wine-staging's HideWineExports; the __wine_* ones stay, Wine's own DLLs
+ * and D3DMetal need them.
+ */
+static BOOL is_hidden_export( FARPROC proc )
+{
+    return hide_wine_exports && (proc == (FARPROC)wine_get_version ||
+                                 proc == (FARPROC)wine_get_build_id ||
+                                 proc == (FARPROC)wine_get_host_version);
+}
+
+
+/*************************************************************************
  *		find_ordinal_export
  *
  * Find an exported function by ordinal.
@@ -1055,6 +1075,13 @@ static FARPROC find_ordinal_export( HMODULE module, const IMAGE_EXPORT_DIRECTORY
     if (((const char *)proc >= (const char *)exports) && 
         ((const char *)proc < (const char *)exports + exp_size))
         return find_forwarded_export( module, (const char *)proc, load_path, importer, is_dynamic );
+
+    /* only for GetProcAddress, not imports; before the relay and snoop thunks */
+    if (is_dynamic && is_hidden_export( proc ))
+    {
+        TRACE( "hiding ordinal %lu of %p\n", ordinal + exports->Base, module );
+        return NULL;
+    }
 
     if (TRACE_ON(snoop))
     {
@@ -4843,6 +4870,7 @@ static void load_global_options(void)
         RTL_CONSTANT_STRING( L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager" );
     UNICODE_STRING val_str;
     HANDLE hkey;
+    WCHAR env_str[16];
 
     val_str.MaximumLength = 0;
     is_prefix_bootstrap =
@@ -4851,6 +4879,13 @@ static void load_global_options(void)
     val_str.MaximumLength = 0;
     wow64_using_32bit_prefix =
         RtlQueryEnvironmentVariable_U( NULL, &wow6432bit_prefix_mode_str, &val_str ) != STATUS_VARIABLE_NOT_FOUND;
+
+    /* WINE_HIDE_WINE_EXPORTS=1 (or y..., t...): see is_hidden_export. Each process
+       takes it from its own Unix environment (add_dynamic_environment), not from its
+       parent's Windows one, so it can be set for some exes only (WINE_EXE_ENV). */
+    if (get_env( L"WINE_HIDE_WINE_EXPORTS", env_str, sizeof(env_str) ))
+        hide_wine_exports = env_str[0] && wcschr( L"1yYtT", env_str[0] );
+    if (hide_wine_exports) TRACE( "hiding Wine's version exports\n" );
 
     InitializeObjectAttributes( &attr, &session_manager_str, OBJ_CASE_INSENSITIVE, 0, NULL );
     if (!NtOpenKey( &hkey, KEY_QUERY_VALUE, &attr ))
