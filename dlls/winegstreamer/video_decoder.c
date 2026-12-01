@@ -605,15 +605,10 @@ static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWOR
     if (index >= decoder->output_type_count)
         return MF_E_NO_MORE_TYPES;
 
-    /* CW HACK 26265 */
-    if (is_macos() && IsEqualGUID(decoder->output_types[index], &MFVideoFormat_NV12))
-    {
-        WARN("Skipping NV12 output format\n");
-        index++;
-
-        if (index >= decoder->output_type_count)
-            return MF_E_NO_MORE_TYPES;
-    }
+    /* CW HACK 26265 skipped NV12 on macOS, where no backend can create the NV12
+     * textures of D3D-bound output. The decoder is no longer D3D-aware there (see
+     * MFT_MESSAGE_SET_D3D_MANAGER), so NV12 only ever goes to system memory, and
+     * Unreal Engine 5's video player (Electra) takes nothing else. */
 
     return create_output_media_type(decoder, decoder->output_types[index], NULL, type);
 }
@@ -863,6 +858,10 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     switch (message)
     {
     case MFT_MESSAGE_SET_D3D_MANAGER:
+        /* On macOS decode to system memory, as an MFT that isn't D3D-aware does:
+         * callers then upload the frames themselves. */
+        if (param && is_macos())
+            return E_NOTIMPL;
         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
             return hr;
 
@@ -1677,8 +1676,8 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
     if (FAILED(hr = MFCreateAttributes(&decoder->attributes, 16)))
         goto failed;
     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_LOW_LATENCY, FALSE))
-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))
+            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, !is_macos()))
+            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, !is_macos()))
             || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes,
                     &MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, FALSE)))
         goto failed;
