@@ -69,6 +69,8 @@
 # include <mach/mach.h>
 # include <mach/mach_error.h>
 # include <mach-o/getsect.h>
+# include <mach-o/dyld.h>
+# include <mach-o/nlist.h>
 # include <crt_externs.h>
 # ifndef _POSIX_SPAWN_DISABLE_ASLR
 #  define _POSIX_SPAWN_DISABLE_ASLR 0x0100
@@ -2224,6 +2226,152 @@ static void hook(void *to_hook, const void *replace)
 
 #ifdef __APPLE__
 /***********************************************************************
+ *           user_cache_path
+ *
+ * The path, relative to the user's cache folder unless absolute; to free.
+ */
+static char *user_cache_path( const char *path )
+{
+    char base[PATH_MAX], *full;
+    size_t len;
+
+    if (path[0] == '/') return strdup( path );
+    len = confstr( _CS_DARWIN_USER_CACHE_DIR, base, sizeof(base) );
+    if (len < 2 || len > sizeof(base)) return NULL;
+    if (asprintf( &full, "%s%s%s", base, base[len - 2] == '/' ? "" : "/", path ) < 0) return NULL;
+    return full;
+}
+
+/* WINE_D3DMETAL_CACHE_ROOT, as a full path ending with '/', as confstr gives folders. */
+static char *d3dmetal_cache_root;
+
+/* D3DMetal's confstr: the user's cache folder is d3dmetal_cache_root. */
+static size_t d3dmetal_confstr( int name, char *buf, size_t size )
+{
+    size_t len;
+
+    if (name != _CS_DARWIN_USER_CACHE_DIR) return confstr( name, buf, size );
+    len = strlen( d3dmetal_cache_root );
+    if (buf && size)
+    {
+        size_t copy = len < size ? len : size - 1;
+        memcpy( buf, d3dmetal_cache_root, copy );
+        buf[copy] = 0;
+    }
+    return len + 1;
+}
+
+/***********************************************************************
+ *           redirect_d3dmetal_confstr
+ *
+ * Called by dyld for every image as it is loaded and bound, before its initializers run.
+ * In D3DMetal's (/System/Library/Frameworks/D3DMetal.framework/Versions/A/D3DMetal, as it
+ * names itself wherever it is), points the symbol pointers of its confstr imports to
+ * d3dmetal_confstr.
+ */
+static void redirect_d3dmetal_confstr( const struct mach_header *mh, intptr_t slide )
+{
+    const struct mach_header_64 *header = (const struct mach_header_64 *)mh;
+    const struct segment_command_64 *seg, *linkedit = NULL;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct load_command *cmd;
+    const struct section_64 *sect;
+    const struct nlist_64 *symbols;
+    const uint32_t *indirect;
+    const char *strings, *name = NULL, *p;
+    uintptr_t linkedit_base, page_mask = getpagesize() - 1;
+    uint32_t i, j, k, index;
+
+    if (header->magic != MH_MAGIC_64) return;
+    for (i = 0, cmd = (const struct load_command *)(header + 1); i < header->ncmds;
+         i++, cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize))
+    {
+        switch (cmd->cmd)
+        {
+        case LC_ID_DYLIB:
+            name = (const char *)cmd + ((const struct dylib_command *)cmd)->dylib.name.offset;
+            break;
+        case LC_SEGMENT_64:
+            if (!strcmp( ((const struct segment_command_64 *)cmd)->segname, SEG_LINKEDIT ))
+                linkedit = (const struct segment_command_64 *)cmd;
+            break;
+        case LC_SYMTAB:
+            symtab = (const struct symtab_command *)cmd;
+            break;
+        case LC_DYSYMTAB:
+            dysymtab = (const struct dysymtab_command *)cmd;
+            break;
+        }
+    }
+    if (!name || !(p = strrchr( name, '/' )) || strcmp( p, "/D3DMetal" ) ||
+        !strstr( name, "/D3DMetal.framework/" ) || !linkedit || !symtab || !dysymtab)
+        return;
+
+    linkedit_base = slide + linkedit->vmaddr - linkedit->fileoff;
+    symbols = (const struct nlist_64 *)(linkedit_base + symtab->symoff);
+    strings = (const char *)(linkedit_base + symtab->stroff);
+    indirect = (const uint32_t *)(linkedit_base + dysymtab->indirectsymoff);
+
+    for (i = 0, cmd = (const struct load_command *)(header + 1); i < header->ncmds;
+         i++, cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize))
+    {
+        if (cmd->cmd != LC_SEGMENT_64) continue;
+        seg = (const struct segment_command_64 *)cmd;
+        for (j = 0, sect = (const struct section_64 *)(seg + 1); j < seg->nsects; j++, sect++)
+        {
+            void **ptrs = (void **)(slide + sect->addr);
+            BOOL read_only = !(seg->initprot & VM_PROT_WRITE) || (seg->flags & SG_READ_ONLY);
+
+            if ((sect->flags & SECTION_TYPE) != S_NON_LAZY_SYMBOL_POINTERS &&
+                (sect->flags & SECTION_TYPE) != S_LAZY_SYMBOL_POINTERS)
+                continue;
+            for (k = 0; k < sect->size / sizeof(*ptrs); k++)
+            {
+                void *page = (void *)((uintptr_t)&ptrs[k] & ~page_mask);
+
+                index = indirect[sect->reserved1 + k];
+                if ((index & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) || index >= symtab->nsyms ||
+                    strcmp( strings + symbols[index].n_un.n_strx, "_confstr" ))
+                    continue;
+                if (read_only && mprotect( page, page_mask + 1, PROT_READ | PROT_WRITE )) continue;
+                ptrs[k] = (void *)d3dmetal_confstr;
+                if (read_only) mprotect( page, page_mask + 1, PROT_READ );
+            }
+        }
+    }
+}
+
+/***********************************************************************
+ *           set_d3dmetal_cache_root
+ *
+ * WINE_D3DMETAL_CACHE_ROOT: a folder, relative to the user's cache folder unless absolute,
+ * that D3DMetal takes for the user's cache folder, so its caches go to
+ * <root>/d3dm/<exe>/shaders.cache/ (and Metal's for it, see set_metal_shader_cache_path).
+ * D3DMetal finds that folder with confstr( _CS_DARWIN_USER_CACHE_DIR ) and has no setting for
+ * it, so other copies of D3DMetal on the Mac (another version, in CrossOver) share its
+ * per-game folders, and each wipes the caches the other wrote: a game compiled all its
+ * shaders again whenever the other one had run it last. Only D3DMetal's own confstr
+ * changes; the rest of the process keeps the real folder.
+ */
+static void set_d3dmetal_cache_root(void)
+{
+    const char *root = getenv( "WINE_D3DMETAL_CACHE_ROOT" );
+    char *full;
+
+    if (!root || !*root || !(full = user_cache_path( root ))) return;
+    if (full[strlen( full ) - 1] == '/') d3dmetal_cache_root = full;
+    else
+    {
+        if (asprintf( &d3dmetal_cache_root, "%s/", full ) < 0) d3dmetal_cache_root = NULL;
+        free( full );
+        if (!d3dmetal_cache_root) return;
+    }
+    TRACE( "D3DMetal's cache folder: %s\n", d3dmetal_cache_root );
+    _dyld_register_func_for_add_image( redirect_d3dmetal_confstr );
+}
+
+/***********************************************************************
  *           set_metal_shader_cache_path
  *
  * WINE_METAL_SHADER_CACHE: the folder for Metal's shader cache in this process, relative
@@ -2239,19 +2387,11 @@ static void set_metal_shader_cache_path(void)
 {
     const char *path = getenv( "WINE_METAL_SHADER_CACHE" );
     void (*pMTLSetShaderCachePath)( CFStringRef );
-    char base[PATH_MAX], *full = NULL, *p;
+    char *full, *p;
     CFStringRef str;
     void *metal;
-    size_t len;
 
-    if (!path || !*path) return;
-    if (path[0] != '/')
-    {
-        len = confstr( _CS_DARWIN_USER_CACHE_DIR, base, sizeof(base) );
-        if (len < 2 || len > sizeof(base)) return;
-        if (asprintf( &full, "%s%s%s", base, base[len - 2] == '/' ? "" : "/", path ) < 0) return;
-    }
-    else if (!(full = strdup( path ))) return;
+    if (!path || !*path || !(full = user_cache_path( path ))) return;
 
     for (p = strchr( full + 1, '/' ); p; p = strchr( p + 1, '/' ))
     {
@@ -2320,6 +2460,7 @@ static void start_main_thread(void)
     }
 
 #ifdef __APPLE__
+    set_d3dmetal_cache_root();
     set_metal_shader_cache_path();
 #endif
 

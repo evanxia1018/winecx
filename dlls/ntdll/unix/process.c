@@ -1007,18 +1007,21 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                    WINE_D3DMETAL_DIR, whose DLLs are then found before Wine's own. Other
                    processes keep the default d3d11/dxgi (e.g. DXMT). They also get their
                    own Metal shader cache, in the folder D3DMetal picks for it (see
-                   set_metal_shader_cache_path); other processes don't inherit one. */
+                   set_metal_shader_cache_path), under WINE_D3DMETAL_CACHE_ROOT when set (see
+                   set_d3dmetal_cache_root); other processes don't inherit one. */
                 unsetenv( "WINE_METAL_SHADER_CACHE" );
                 if (d3dmetal_dir && *d3dmetal_dir && exe_in_list( getenv( "WINE_D3DMETAL_EXES" ), path ))
                 {
-                    const char *prepend = getenv( "WINEDLLPATH_PREPEND" );
+                    const char *prepend = getenv( "WINEDLLPATH_PREPEND" ), *root = getenv( "WINE_D3DMETAL_CACHE_ROOT" );
                     char *value;
 
+                    if (!root) root = "";
                     if (asprintf( &value, "%s%s%s", d3dmetal_dir, prepend ? ":" : "", prepend ? prepend : "" ) >= 0)
                         setenv( "WINEDLLPATH_PREPEND", value, 1 );
                     if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
                         setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
-                    if (asprintf( &value, "d3dm/%s/shaders.cache/", name ) >= 0)
+                    if (asprintf( &value, "%s%sd3dm/%s/shaders.cache/", root,
+                                  *root && root[strlen( root ) - 1] != '/' ? "/" : "", name ) >= 0)
                         setenv( "WINE_METAL_SHADER_CACHE", value, 1 );
                 }
 
