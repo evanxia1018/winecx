@@ -1005,7 +1005,10 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 
                 /* WINE_D3DMETAL_EXES: run these with Apple's D3DMetal (Direct3D 12) from
                    WINE_D3DMETAL_DIR, whose DLLs are then found before Wine's own. Other
-                   processes keep the default d3d11/dxgi (e.g. DXMT). */
+                   processes keep the default d3d11/dxgi (e.g. DXMT). They also get their
+                   own Metal shader cache, in the folder D3DMetal picks for it (see
+                   set_metal_shader_cache_path); other processes don't inherit one. */
+                unsetenv( "WINE_METAL_SHADER_CACHE" );
                 if (d3dmetal_dir && *d3dmetal_dir && exe_in_list( getenv( "WINE_D3DMETAL_EXES" ), path ))
                 {
                     const char *prepend = getenv( "WINEDLLPATH_PREPEND" );
@@ -1015,6 +1018,8 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                         setenv( "WINEDLLPATH_PREPEND", value, 1 );
                     if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
                         setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
+                    if (asprintf( &value, "d3dm/%s/shaders.cache/", name ) >= 0)
+                        setenv( "WINE_METAL_SHADER_CACHE", value, 1 );
                 }
 
                 /* WINE_EXE_ENV: more variables for some exes only, as

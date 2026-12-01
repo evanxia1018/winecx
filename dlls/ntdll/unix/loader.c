@@ -2222,6 +2222,56 @@ static void hook(void *to_hook, const void *replace)
 }
 #endif
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           set_metal_shader_cache_path
+ *
+ * WINE_METAL_SHADER_CACHE: the folder for Metal's shader cache in this process, relative
+ * to the user's cache folder unless absolute. Metal uses one folder per process, chosen
+ * the first time anything in it compiles a shader, so it is set here, before any DLL runs.
+ * Without it every process of an app bundle shares the bundle's folder, and Metal keeps at
+ * most 1 GiB of shaders there: games and their launcher evicted each other's shaders, so a
+ * game compiled them again at every start. D3DMetal asks for its own per-game folder as
+ * well, but only once a game creates a DXGI factory, which comes too late when Metal was
+ * used before.
+ */
+static void set_metal_shader_cache_path(void)
+{
+    const char *path = getenv( "WINE_METAL_SHADER_CACHE" );
+    void (*pMTLSetShaderCachePath)( CFStringRef );
+    char base[PATH_MAX], *full = NULL, *p;
+    CFStringRef str;
+    void *metal;
+    size_t len;
+
+    if (!path || !*path) return;
+    if (path[0] != '/')
+    {
+        len = confstr( _CS_DARWIN_USER_CACHE_DIR, base, sizeof(base) );
+        if (len < 2 || len > sizeof(base)) return;
+        if (asprintf( &full, "%s%s%s", base, base[len - 2] == '/' ? "" : "/", path ) < 0) return;
+    }
+    else if (!(full = strdup( path ))) return;
+
+    for (p = strchr( full + 1, '/' ); p; p = strchr( p + 1, '/' ))
+    {
+        *p = 0;
+        mkdir( full, 0777 );
+        *p = '/';
+    }
+    mkdir( full, 0777 );
+
+    if ((metal = dlopen( "/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL )) &&
+        (pMTLSetShaderCachePath = dlsym( metal, "MTLSetShaderCachePath" )) &&
+        (str = CFStringCreateWithCString( NULL, full, kCFStringEncodingUTF8 )))
+    {
+        pMTLSetShaderCachePath( str );
+        CFRelease( str );
+    }
+    free( full );
+}
+#endif
+
 /***********************************************************************
  *           start_main_thread
  */
@@ -2268,6 +2318,10 @@ static void start_main_thread(void)
             free(name);
         }
     }
+
+#ifdef __APPLE__
+    set_metal_shader_cache_path();
+#endif
 
     server_init_process_done();
 }
