@@ -967,6 +967,16 @@ static BOOL retarget_stream(struct coreaudio_stream *stream, AudioDeviceID new_i
     stream->dev_id = new_id;
     os_unfair_lock_unlock(&stream->lock);
 
+    /* the new device's I/O period as the stream got at creation (unix_create_stream sets it on
+     * the device), within what the new device allows; best effort, it plays either way */
+    {
+        unsigned int min_frames, max_frames;
+
+        if(SUCCEEDED(get_device_period_frame_range(new_id, stream->flow, &min_frames, &max_frames)))
+            set_device_period_frame_size(new_id, stream->flow,
+                                         max(min_frames, min(stream->period_frames, max_frames)));
+    }
+
     /* Re-apply the client format; AUHAL rebuilds its internal converter for
      * the new device's native rate. dev_desc is the client format for render
      * streams and is device-independent (see ca_setup_audiounit). */
