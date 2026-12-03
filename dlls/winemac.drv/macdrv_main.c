@@ -29,6 +29,10 @@
 
 #include <Security/AuthSession.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
@@ -462,6 +466,47 @@ static void load_strings(struct localized_string *str)
 
 
 /***********************************************************************
+ *              log_to_dir
+ *
+ * WINEMAC_LOG_DIR=DIR (diagnostics, for a game through WINE_EXE_ENV): this process's
+ * standard error goes to DIR/YYYYmmdd-HHMMSS-PID.log ("~/" is the home folder; DIR is
+ * made if missing). That is where winemac's logs (WINEMAC_PACE_LOG, WINEMAC_LOG_*) and the
+ * Metal HUD's frame log (MTL_HUD_LOG_ENABLED) are written; a game started by Steam
+ * otherwise writes them where Steam's own output goes: nowhere when Steam was opened from
+ * the Finder, so a slow stretch in real play left no frame times behind. A process it
+ * starts inherits the variable and gets a file of its own.
+ */
+static void log_to_dir(void)
+{
+    const char *dir = getenv("WINEMAC_LOG_DIR"), *home = getenv("HOME");
+    char path[PATH_MAX], stamp[32], *p;
+    time_t now = time(NULL);
+    struct tm tm;
+    int fd, len;
+
+    if (!dir || !*dir) return;
+    if (!strncmp(dir, "~/", 2) && home)
+        len = snprintf(path, sizeof(path), "%s/%s", home, dir + 2);
+    else
+        len = snprintf(path, sizeof(path), "%s", dir);
+    if (len <= 0 || len >= sizeof(path) - 40) return;
+    for (p = path + 1; *p; p++)
+    {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(path, 0755);
+        *p = '/';
+    }
+    mkdir(path, 0755);
+    strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime_r(&now, &tm));
+    snprintf(path + len, sizeof(path) - len, "/%s-%d.log", stamp, (int)getpid());
+    if ((fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644)) == -1) return;
+    dup2(fd, 2);
+    close(fd);
+}
+
+
+/***********************************************************************
  *              macdrv_init
  */
 static NTSTATUS macdrv_init(void *arg)
@@ -470,6 +515,7 @@ static NTSTATUS macdrv_init(void *arg)
     SessionAttributeBits attributes;
     OSStatus status;
 
+    log_to_dir();
     app_icon_callback = params->app_icon_callback;
     app_quit_request_callback = params->app_quit_request_callback;
     regcreateopenkeyexa_callback = params->regcreateopenkeyexa_callback;
