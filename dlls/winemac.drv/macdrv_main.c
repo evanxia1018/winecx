@@ -473,18 +473,22 @@ static void load_strings(struct localized_string *str)
  * made if missing). That is where winemac's logs (WINEMAC_PACE_LOG, WINEMAC_LOG_*) and the
  * Metal HUD's frame log (MTL_HUD_LOG_ENABLED) are written; a game started by Steam
  * otherwise writes them where Steam's own output goes: nowhere when Steam was opened from
- * the Finder, so a slow stretch in real play left no frame times behind. A process it
- * starts inherits the variable and gets a file of its own.
+ * the Finder, so a slow stretch in real play left no frame times behind. Only output that
+ * would be lost moves: standard error that already goes to a file, a pipe or a socket (a
+ * test tool or STEAM_LOG keeping it) stays where it goes. A process it starts inherits the
+ * variable and gets a file of its own.
  */
 static void log_to_dir(void)
 {
     const char *dir = getenv("WINEMAC_LOG_DIR"), *home = getenv("HOME");
     char path[PATH_MAX], stamp[32], *p;
     time_t now = time(NULL);
+    struct stat st;
     struct tm tm;
     int fd, len;
 
     if (!dir || !*dir) return;
+    if (!fstat(2, &st) && (S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) return;
     if (!strncmp(dir, "~/", 2) && home)
         len = snprintf(path, sizeof(path), "%s/%s", home, dir + 2);
     else
