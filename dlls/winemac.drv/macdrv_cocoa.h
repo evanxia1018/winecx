@@ -328,6 +328,7 @@ enum {
     QUIT_REASON_LOGOUT,
     QUIT_REASON_RESTART,
     QUIT_REASON_SHUTDOWN,
+    QUIT_REASON_OTHER,      /* a quit event with a reason not listed here */
 };
 
 typedef uint64_t macdrv_event_mask;

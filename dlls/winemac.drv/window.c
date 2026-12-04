@@ -2337,6 +2337,7 @@ void macdrv_app_quit_requested(const macdrv_event *event)
 
     if (event->app_quit_requested.reason == QUIT_REASON_LOGOUT)
         params.flags = ENDSESSION_LOGOFF;
+    params.user_quit = event->app_quit_requested.reason == QUIT_REASON_NONE;
 
     KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
 }

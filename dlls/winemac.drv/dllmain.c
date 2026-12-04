@@ -22,6 +22,7 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
 #include "ntgdi.h"
 #include "macdrv_res.h"
 #include "shellapi.h"
@@ -193,6 +194,81 @@ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT 
 
 
 /***********************************************************************
+ *              exe_in_list
+ *
+ * Whether exe (a full path) is in list: exe names or ends of their paths
+ * ("a\b.exe"), comma-separated, case-insensitive. Modifies list.
+ */
+static BOOL exe_in_list(const WCHAR *exe, WCHAR *list)
+{
+    size_t exe_len = wcslen(exe), len;
+    WCHAR *entry, *end, *p;
+
+    for (p = list; *p; p++) if (*p == '/') *p = '\\';
+    for (entry = list; entry; entry = end ? end + 1 : NULL)
+    {
+        if ((end = wcschr(entry, ','))) *end = 0;
+        len = wcslen(entry);
+        if (!len || len > exe_len || (len < exe_len && exe[exe_len - len - 1] != '\\')) continue;
+        if (CompareStringOrdinal(exe + exe_len - len, len, entry, len, TRUE) == CSTR_EQUAL) return TRUE;
+    }
+    return FALSE;
+}
+
+
+static WCHAR *get_env(const WCHAR *name)
+{
+    DWORD len = GetEnvironmentVariableW(name, NULL, 0);
+    WCHAR *ret;
+
+    if (!len || !(ret = HeapAlloc(GetProcessHeap(), 0, len * sizeof(WCHAR)))) return NULL;
+    if (GetEnvironmentVariableW(name, ret, len) < len && *ret) return ret;
+    HeapFree(GetProcessHeap(), 0, ret);
+    return NULL;
+}
+
+
+/***********************************************************************
+ *              run_quit_command
+ *
+ * WINEMAC_QUIT_COMMAND=CMDLINE with WINEMAC_QUIT_COMMAND_EXES=a.exe,b.exe: when the user
+ * quits one of these exes from macOS (the Dock's Quit, Command-Q or the Quit menu item, a
+ * script's quit), start the Windows command line CMDLINE instead of ending that process,
+ * and let it quit the app its own way. The list holds exe names or ends of their paths
+ * (a\b.exe), case-insensitive; other processes, e.g. the games an app starts, inherit the
+ * variables but are not affected. Steam's window, and so its Dock icon, belongs to
+ * steamwebhelper.exe: quitting it ended only that process, steam.exe started another one,
+ * and Steam kept running with its menu bar icon. "C:\...\steam.exe" -shutdown quits all
+ * of Steam the way its own Exit does. Logging out, restarting and shutting down still end
+ * the session of the process's windows, as Windows does then.
+ */
+static BOOL run_quit_command(void)
+{
+    WCHAR exe[MAX_PATH], *exes, *cmd = NULL;
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    BOOL ret = FALSE;
+    DWORD len;
+
+    if (!(exes = get_env(L"WINEMAC_QUIT_COMMAND_EXES"))) return FALSE;
+    len = GetModuleFileNameW(NULL, exe, ARRAY_SIZE(exe));
+    if (len && len < ARRAY_SIZE(exe) && exe_in_list(exe, exes) && (cmd = get_env(L"WINEMAC_QUIT_COMMAND")))
+    {
+        if ((ret = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)))
+        {
+            TRACE("started %s\n", debugstr_w(cmd));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        else WARN("failed to start %s, error %lu\n", debugstr_w(cmd), GetLastError());
+    }
+    HeapFree(GetProcessHeap(), 0, cmd);
+    HeapFree(GetProcessHeap(), 0, exes);
+    return ret;
+}
+
+
+/***********************************************************************
  *              macdrv_app_quit_request
  */
 NTSTATUS WINAPI macdrv_app_quit_request(void *arg, ULONG size)
@@ -200,6 +276,13 @@ NTSTATUS WINAPI macdrv_app_quit_request(void *arg, ULONG size)
     struct app_quit_request_params *params = arg;
     struct quit_info *qi;
     UINT i;
+
+    if (params->user_quit && run_quit_command())
+    {
+        /* the app quits by itself; this process stays until then */
+        quit_reply(FALSE);
+        return STATUS_SUCCESS;
+    }
 
     qi = HeapAlloc(GetProcessHeap(), 0, sizeof(*qi));
     if (!qi)

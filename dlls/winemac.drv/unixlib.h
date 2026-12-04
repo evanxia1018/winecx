@@ -65,6 +65,7 @@ struct app_quit_request_params
 {
     struct dispatch_callback_params dispatch;
     UINT flags;
+    UINT user_quit;     /* the user quit the app, not a logout, restart or shutdown */
 };
 
 /* macdrv_dnd_query_exited params */

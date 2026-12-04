@@ -2580,25 +2580,36 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSApplicationTerminateReply ret = NSTerminateNow;
         NSAppleEventManager* m = [NSAppleEventManager sharedAppleEventManager];
         NSAppleEventDescriptor* desc = [m currentAppleEvent];
+        NSAppleEventDescriptor* reason;
         macdrv_event* event;
         WineEventQueue* queue;
 
+        /* AERegistry.h calls the quit reason a parameter; it was looked up as
+           an attribute. Take either. */
+        reason = [desc attributeDescriptorForKeyword:kAEQuitReason];
+        if (!reason) reason = [desc paramDescriptorForKeyword:kAEQuitReason];
+
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
         event->deliver = 1;
-        switch ([[desc attributeDescriptorForKeyword:kAEQuitReason] int32Value])
+        switch ([reason int32Value])
         {
             case kAELogOut:
             case kAEReallyLogOut:
                 event->app_quit_requested.reason = QUIT_REASON_LOGOUT;
                 break;
             case kAEShowRestartDialog:
+            case kAERestart:
                 event->app_quit_requested.reason = QUIT_REASON_RESTART;
                 break;
             case kAEShowShutdownDialog:
+            case kAEShutDown:
                 event->app_quit_requested.reason = QUIT_REASON_SHUTDOWN;
                 break;
             default:
-                event->app_quit_requested.reason = QUIT_REASON_NONE;
+                /* Only the end of the session gives a reason (AERegistry.h: kAEQuitAll,
+                   kAEShutDown, kAERestart, kAEReallyLogOut); the Dock's Quit, the Quit
+                   menu item and NSRunningApplication's terminate give none. */
+                event->app_quit_requested.reason = reason ? QUIT_REASON_OTHER : QUIT_REASON_NONE;
                 break;
         }
 
