@@ -432,6 +432,10 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 
 #if defined(IP_TOS)
                     case IP_TOS:
+#if defined(IP_RECVTOS) && IP_RECVTOS != IP_TOS
+                    /* macOS and the BSDs deliver the TOS byte under the option's name */
+                    case IP_RECVTOS:
+#endif
                     {
                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
                         ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
