@@ -94,9 +94,9 @@ struct coreaudio_stream
     char *device;
     BOOL follows_default;
     BOOL retarget_failed;
-    float *channel_vols; /* session * stream volume per channel; guarded by follow_lock */
-    float master_vol;    /* guarded by follow_lock */
-    BOOL vols_set;       /* guarded by follow_lock */
+    float *vols;         /* per channel: master * session * stream volume, applied to the
+                          * samples the unit pulls (apply_volumes); guarded by lock */
+    enum { VOL_NONE, VOL_U8, VOL_S16, VOL_S24, VOL_S32, VOL_F32, VOL_F64 } vol_format;
 
     EDataFlow flow;
     DWORD flags;
@@ -400,6 +400,72 @@ static void silence_buffer(struct coreaudio_stream *stream, BYTE *buffer, UINT32
         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
 }
 
+/* The application's volumes (session, stream, channel; ISimpleAudioVolume's mute is a
+ * master volume of 0) are applied to its samples here, as winepulse and winealsa do. They
+ * used to be written to the output device's own volume (kAudioDevicePropertyVolumeScalar,
+ * global scope): where a device takes that, it is the Mac's volume for every application;
+ * the built-in speakers of Apple silicon Macs (and virtual devices) have only an output-scope
+ * volume, so the writes failed and a game's own volume did nothing (Wine bug 58113). A stream
+ * that follows the default output keeps its volumes. */
+static int volume_format(const WAVEFORMATEX *fmt)
+{
+    const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
+    UINT32 bytes = fmt->nChannels ? fmt->nBlockAlign / fmt->nChannels : 0;
+
+    if(fmt->wFormatTag == WAVE_FORMAT_PCM ||
+       (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM))){
+        switch(bytes){
+        case 1: return VOL_U8;
+        case 2: return VOL_S16;
+        case 3: return VOL_S24;
+        case 4: return VOL_S32;
+        }
+    }else if(fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+             (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT))){
+        switch(bytes){
+        case 4: return VOL_F32;
+        case 8: return VOL_F64;
+        }
+    }
+    return VOL_NONE;
+}
+
+/* stream->lock held */
+static void apply_volumes(struct coreaudio_stream *stream, BYTE *buf, UINT32 frames)
+{
+    UINT32 channels = stream->fmt->nChannels, i, n = frames * channels, unity = 0, silent = 0;
+    const float *vols = stream->vols;
+
+    for(i = 0; i < channels; i++){
+        if(vols[i] == 1.0f) unity++;
+        else if(vols[i] == 0.0f) silent++;
+    }
+    if(unity == channels || !frames) return;
+    if(silent == channels){
+        silence_buffer(stream, buf, frames);
+        return;
+    }
+
+#define SCALE(type, expr) do { type *p = (type *)buf; for(i = 0; i < n; i++) p[i] = expr; } while(0)
+    switch(stream->vol_format){
+    case VOL_U8:  SCALE(UINT8, (int)((p[i] - 128) * vols[i % channels]) + 128); break;
+    case VOL_S16: SCALE(INT16, p[i] * vols[i % channels]); break;
+    case VOL_S32: SCALE(INT32, p[i] * vols[i % channels]); break;
+    case VOL_F32: SCALE(float, p[i] * vols[i % channels]); break;
+    case VOL_F64: SCALE(double, p[i] * vols[i % channels]); break;
+    case VOL_S24:
+        for(i = 0; i < n; i++, buf += 3){
+            INT32 v = (INT32)((UINT32)buf[0] << 8 | (UINT32)buf[1] << 16 | (UINT32)buf[2] << 24) >> 8;
+            v = v * vols[i % channels];
+            buf[0] = v; buf[1] = v >> 8; buf[2] = v >> 16;
+        }
+        break;
+    case VOL_NONE:
+        break;
+    }
+#undef SCALE
+}
+
 /* CA is pulling data from us */
 static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
@@ -422,6 +488,8 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
             memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
         }else
             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
+
+        apply_volumes(stream, data->mBuffers[0].mData, to_copy_frames);
 
         stream->lcl_offs_frames += to_copy_frames;
         stream->lcl_offs_frames %= stream->bufsize_frames;
@@ -890,37 +958,6 @@ static OSStatus start_unit(struct coreaudio_stream *stream)
     return noErr;
 }
 
-/* Caller either holds follow_lock (retargeting) or is the application's
- * volume call, which is the only writer of the cached volumes. */
-static void apply_stream_volumes(struct coreaudio_stream *stream, AudioDeviceID dev_id)
-{
-    AudioObjectPropertyAddress prop_addr = {
-        kAudioDevicePropertyVolumeScalar,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    Float32 level = stream->master_vol;
-    OSStatus sc;
-    UINT32 i;
-
-    sc = AudioObjectSetPropertyData(dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
-    if (sc == noErr)
-        level = 1.0f;
-    else
-        WARN("Couldn't set master volume, applying it directly to the channels: %x\n", (int)sc);
-
-    for (i = 1; i <= stream->fmt->nChannels; ++i) {
-        const float vol = level * stream->channel_vols[i - 1];
-
-        prop_addr.mElement = i;
-
-        sc = AudioObjectSetPropertyData(dev_id, &prop_addr, 0, NULL, sizeof(float), &vol);
-        if (sc != noErr) {
-            WARN("Couldn't set channel #%u volume: %x\n", i, (int)sc);
-        }
-    }
-}
-
 /* Caller holds follow_lock. Must NOT hold stream->lock across
  * AudioOutputUnitStop/Start: Stop synchronises with the IO thread, whose
  * render callback takes stream->lock, so holding it here would deadlock. */
@@ -994,11 +1031,6 @@ static BOOL retarget_stream(struct coreaudio_stream *stream, AudioDeviceID new_i
         stream->retarget_failed = TRUE;
         return FALSE;
     }
-
-    /* the replacement device plays at its own hardware volume; restore the
-     * application's levels */
-    if(stream->vols_set)
-        apply_stream_volumes(stream, new_id);
 
     stream->retarget_failed = FALSE;
     return TRUE;
@@ -1181,6 +1213,7 @@ static NTSTATUS unix_create_stream(void *args)
     AURenderCallbackStruct input;
     OSStatus sc;
     SIZE_T size;
+    UINT32 i;
 
     params->result = S_OK;
 
@@ -1195,10 +1228,15 @@ static NTSTATUS unix_create_stream(void *args)
         params->result = E_OUTOFMEMORY;
         goto end;
     }
-    if(!(stream->channel_vols = calloc(params->fmt->nChannels, sizeof(float)))){
+    if(!(stream->vols = malloc(params->fmt->nChannels * sizeof(float)))){
         params->result = E_OUTOFMEMORY;
         goto end;
     }
+    for(i = 0; i < params->fmt->nChannels; i++)
+        stream->vols[i] = 1.0f;
+    stream->vol_format = volume_format(params->fmt);
+    if(params->flow == eRender && stream->vol_format == VOL_NONE)
+        FIXME("no volume control for format tag %#x, %u bits\n", params->fmt->wFormatTag, params->fmt->wBitsPerSample);
     if(params->device && !(stream->device = strdup(params->device))){
         params->result = E_OUTOFMEMORY;
         goto end;
@@ -1296,7 +1334,7 @@ end:
     if(FAILED(params->result)){
         if(stream->converter) AudioConverterDispose(stream->converter);
         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
-        free(stream->channel_vols);
+        free(stream->vols);
         free(stream->device);
         free(stream->fmt);
         free(stream);
@@ -1355,7 +1393,7 @@ static NTSTATUS unix_release_stream( void *args )
         NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer,
                             &size, MEM_RELEASE);
     }
-    free(stream->channel_vols);
+    free(stream->vols);
     free(stream->device);
     free(stream->fmt);
     free(stream);
@@ -2314,23 +2352,15 @@ static NTSTATUS unix_set_volumes(void *args)
 {
     struct set_volumes_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
-    AudioDeviceID dev_id;
     UINT32 i;
 
-    /* cache the volumes so a retarget can re-apply them to the new device */
-    pthread_mutex_lock(&follow_lock);
-    for (i = 0; i < stream->fmt->nChannels; ++i)
-        stream->channel_vols[i] = params->session_volumes[i] * params->volumes[i];
-    stream->master_vol = params->master_volume;
-    stream->vols_set = TRUE;
-    pthread_mutex_unlock(&follow_lock);
-
-    /* dev_id can be retargeted concurrently; take a consistent snapshot */
+    /* applied to render streams' samples (apply_volumes); never to the device, whose volume is
+     * the Mac's for every application */
     os_unfair_lock_lock(&stream->lock);
-    dev_id = stream->dev_id;
+    for (i = 0; i < stream->fmt->nChannels; ++i)
+        stream->vols[i] = params->master_volume * params->session_volumes[i] * params->volumes[i];
     os_unfair_lock_unlock(&stream->lock);
 
-    apply_stream_volumes(stream, dev_id);
     return STATUS_SUCCESS;
 }
 
