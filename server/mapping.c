@@ -105,6 +105,7 @@ struct shared_map
 #define SECTION_COPY_MAGIC    0x31504353  /* "SCP1" */
 #define SECTION_COPY_MIN_SIZE 0x100000
 #define SECTION_COPY_MAX_TIME 300         /* ms spent copying at each mapping */
+#define SECTION_COPY_MAX_EXE_SIZE 0x2000000  /* executables: helpers that run as several processes */
 
 struct section_copy_header
 {
@@ -816,8 +817,12 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
             copies[i].pos = total_size + copies_size;
             copies_size += round_size( copies[i].file_size, host_page_mask );
         }
-        /* sections that don't fit in the image together overlap; leave such images alone */
-        if (copies_size > mapping->image.map_size)
+        /* leave alone images whose sections together don't fit in them (they overlap), and big
+         * main executables: one process runs them and others map them only for a moment (to start
+         * a process, to read their version or resources), so copying them saves nothing and holds
+         * up the server */
+        if (copies_size > mapping->image.map_size ||
+            (!(mapping->image.image_charact & IMAGE_FILE_DLL) && copies_size > SECTION_COPY_MAX_EXE_SIZE))
         {
             nb_copies = 0;
             total_size = shared_size;
