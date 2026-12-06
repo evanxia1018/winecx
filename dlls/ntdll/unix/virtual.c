@@ -3056,6 +3056,144 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+/* Read-only sections whose data isn't at a host page aligned position in the image file can't be
+ * mmapped from it. The server copies big ones into the shared file of the image instead, at host
+ * page aligned positions, so that all the processes map the same pages; a table right after the
+ * writable shared sections lists the copies. Keep in sync with server/mapping.c. */
+
+#define SECTION_COPY_MAGIC 0x31504353  /* "SCP1" */
+
+struct section_copy_header
+{
+    unsigned int       magic;        /* SECTION_COPY_MAGIC */
+    unsigned int       count;        /* number of section copies following the header */
+};
+
+struct section_copy
+{
+    unsigned int       section;      /* index of the section in the section table */
+    unsigned int       rva;          /* VirtualAddress of the section */
+    unsigned long long file_start;   /* position of the section data in the image file */
+    unsigned long long file_size;    /* size of the section data in the image file */
+    unsigned long long pos;          /* host page aligned position of the copy in the shared file */
+};
+
+struct section_copies
+{
+    struct section_copy *copies;
+    unsigned int         count;
+    int                  fd;         /* shared file */
+    off_t                size;       /* size of the shared file */
+    char                *buffer;     /* two host pages, to compare the copies with the image file */
+};
+
+
+/***********************************************************************
+ *           get_section_copies
+ *
+ * Read the table of section copies from the shared file of an image.
+ */
+static BOOL get_section_copies( struct section_copies *copies, int shared_fd,
+                                const IMAGE_SECTION_HEADER *sec, unsigned int nb_sec, SIZE_T align_mask )
+{
+    struct section_copy_header header;
+    struct stat st;
+    off_t pos = 0;
+    ssize_t size;
+    unsigned int i;
+
+    memset( copies, 0, sizeof(*copies) );
+    if (shared_fd == -1) return FALSE;
+
+    for (i = 0; i < nb_sec; i++)
+    {
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+        if (!sec[i].Misc.VirtualSize) pos += ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
+        else pos += ROUND_SIZE( 0, sec[i].Misc.VirtualSize, align_mask );
+    }
+    pos = ROUND_SIZE( 0, pos, host_page_mask );
+
+    if (fstat( shared_fd, &st ) == -1 || st.st_size < pos + (off_t)sizeof(header)) return FALSE;
+    if (pread( shared_fd, &header, sizeof(header), pos ) != sizeof(header)) return FALSE;
+    if (header.magic != SECTION_COPY_MAGIC || !header.count || header.count > nb_sec) return FALSE;
+
+    size = header.count * sizeof(*copies->copies);
+    if (!(copies->copies = malloc( size ))) return FALSE;
+    if (!(copies->buffer = malloc( 2 * host_page_size )) ||
+        pread( shared_fd, copies->copies, size, pos + sizeof(header) ) != size)
+    {
+        free( copies->copies );
+        free( copies->buffer );
+        memset( copies, 0, sizeof(*copies) );
+        return FALSE;
+    }
+    copies->count = header.count;
+    copies->fd = shared_fd;
+    copies->size = st.st_size;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           same_section_data
+ *
+ * Check that a range of a section holds the same data in the image file and in its copy.
+ * The copy has zeros past the end of the file, as memory read from the file.
+ */
+static BOOL same_section_data( const struct section_copies *copies, const struct section_copy *copy,
+                               int fd, SIZE_T offset, SIZE_T size )
+{
+    char *data = copies->buffer, *copy_data = copies->buffer + host_page_size;
+    ssize_t res = pread( fd, data, size, copy->file_start + offset );
+
+    if (res < 0) return FALSE;
+    if (pread( copies->fd, copy_data, size, copy->pos + offset ) != (ssize_t)size) return FALSE;
+    if (memcmp( data, copy_data, res )) return FALSE;
+    while ((SIZE_T)res < size) if (copy_data[res++]) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           map_section_copy
+ *
+ * Map a read-only section from its copy in the shared file, once sure that this is
+ * where its data is.
+ */
+static BOOL map_section_copy( struct file_view *view, const struct section_copies *copies,
+                              const IMAGE_SECTION_HEADER *sec, unsigned int index,
+                              int fd, SIZE_T file_start, SIZE_T file_size )
+{
+    const struct section_copy *copy = NULL;
+    SIZE_T last = (file_size - 1) & ~host_page_mask;
+    unsigned int i;
+
+    for (i = 0; i < copies->count; i++)
+        if (copies->copies[i].section == index) copy = &copies->copies[i];
+    if (!copy) return FALSE;
+
+    if (sec->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) return FALSE;
+    if (copy->rva != sec->VirtualAddress || copy->file_start != file_start || copy->file_size != file_size)
+        return FALSE;
+    if ((sec->VirtualAddress & host_page_mask) || (copy->pos & host_page_mask)) return FALSE;
+    if (copy->pos > copies->size || ROUND_SIZE( 0, file_size, host_page_mask ) > copies->size - copy->pos)
+        return FALSE;
+    if (!same_section_data( copies, copy, fd, 0, min( file_size, host_page_size )) ||
+        !same_section_data( copies, copy, fd, last, file_size - last ))
+    {
+        WARN_(module)( "section %.8s differs from its copy, reading it from the file\n", sec->Name );
+        return FALSE;
+    }
+    if (map_file_into_view( view, copies->fd, sec->VirtualAddress, file_size, copy->pos,
+                            VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE ) != STATUS_SUCCESS)
+        return FALSE;
+
+    TRACE_(module)( "mapped section %.8s from its copy at %#llx\n", sec->Name, copy->pos );
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -3071,6 +3209,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     IMAGE_SECTION_HEADER *sections = NULL, *sec;
     IMAGE_DATA_DIRECTORY *imports, *dir;
     NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
+    struct section_copies copies = { 0 };
     int i;
     off_t pos;
     struct stat st;
@@ -3137,6 +3276,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
 
     /* map all the sections */
+
+    get_section_copies( &copies, shared_fd, sec, nt->FileHeader.NumberOfSections, align_mask );
 
     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
@@ -3206,9 +3347,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
             end < file_start ||
-            map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
-                                VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS)
+            (!map_section_copy( view, &copies, &sec[i], i, fd, file_start, file_size ) &&
+             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
+                                 removable ) != STATUS_SUCCESS))
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
@@ -3298,6 +3440,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     status = STATUS_SUCCESS;
 
 done:
+    free( copies.copies );
+    free( copies.buffer );
     free( sections );
     return status;
 }

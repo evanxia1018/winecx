@@ -21,6 +21,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -69,6 +70,16 @@ static const struct object_ops ranges_ops =
     .destroy = ranges_destroy,
 };
 
+/* size and change times of a file: data read from it is stale once they change */
+struct file_version
+{
+    file_pos_t      size;
+    time_t          mtime;
+    time_t          ctime;
+    long            mtime_nsec;
+    long            ctime_nsec;
+};
+
 /* file backing the shared sections of a PE image mapping */
 struct shared_map
 {
@@ -77,6 +88,37 @@ struct shared_map
     struct file    *file;            /* temp file holding the shared data */
     char            tmp_name[16];    /* name of temp file */
     struct list     entry;           /* entry in global shared maps list */
+    struct file_version version;     /* PE file version the shared data was read from */
+    struct section_copy *copies;     /* read-only sections to copy into the temp file */
+    unsigned int    nb_copies;       /* number of sections to copy, 0 once done or failed */
+    mem_size_t      copied;          /* bytes of them copied so far */
+    mem_size_t      table_pos;       /* position of the table of copies in the temp file */
+    mem_size_t      shared_size;     /* size of the writable shared sections in the temp file */
+};
+
+/* Read-only sections whose data isn't at a host page aligned position in the image file can't be
+ * mmapped from it, so each process mapping the image would read them into memory of its own. Big
+ * ones are copied into the shared temp file instead, at host page aligned positions, and all the
+ * processes map the same pages. A table right after the writable shared sections tells the client
+ * where the copies are. Keep in sync with dlls/ntdll/unix/virtual.c. */
+
+#define SECTION_COPY_MAGIC    0x31504353  /* "SCP1" */
+#define SECTION_COPY_MIN_SIZE 0x100000
+#define SECTION_COPY_MAX_TIME 300         /* ms spent copying at each mapping */
+
+struct section_copy_header
+{
+    unsigned int       magic;        /* SECTION_COPY_MAGIC */
+    unsigned int       count;        /* number of section copies following the header */
+};
+
+struct section_copy
+{
+    unsigned int       section;      /* index of the section in the section table */
+    unsigned int       rva;          /* VirtualAddress of the section */
+    unsigned long long file_start;   /* position of the section data in the image file */
+    unsigned long long file_size;    /* size of the section data in the image file */
+    unsigned long long pos;          /* host page aligned position of the copy in the shared file */
 };
 
 static void shared_map_dump( struct object *obj, int verbose );
@@ -258,6 +300,7 @@ static void shared_map_destroy( struct object *obj )
     release_object( shared->fd );
     release_object( shared->file );
     list_remove( &shared->entry );
+    free( shared->copies );
 }
 
 /* extend a file beyond the current end of file */
@@ -475,13 +518,42 @@ void free_mapped_views( struct process *process )
         free_memory_view( LIST_ENTRY( ptr, struct memory_view, entry ));
 }
 
-/* find the shared PE mapping for a given mapping */
-static struct shared_map *get_shared_file( struct fd *fd )
+/* get the size and change times of a file */
+static void get_file_version( const struct stat *st, struct file_version *version )
+{
+    version->size  = st->st_size;
+    version->mtime = st->st_mtime;
+    version->ctime = st->st_ctime;
+#if defined(HAVE_STRUCT_STAT_ST_MTIM)
+    version->mtime_nsec = st->st_mtim.tv_nsec;
+#elif defined(HAVE_STRUCT_STAT_ST_MTIMESPEC)
+    version->mtime_nsec = st->st_mtimespec.tv_nsec;
+#else
+    version->mtime_nsec = 0;
+#endif
+#if defined(HAVE_STRUCT_STAT_ST_CTIM)
+    version->ctime_nsec = st->st_ctim.tv_nsec;
+#elif defined(HAVE_STRUCT_STAT_ST_CTIMESPEC)
+    version->ctime_nsec = st->st_ctimespec.tv_nsec;
+#else
+    version->ctime_nsec = 0;
+#endif
+}
+
+static int is_same_file_version( const struct file_version *v1, const struct file_version *v2 )
+{
+    return (v1->size == v2->size &&
+            v1->mtime == v2->mtime && v1->mtime_nsec == v2->mtime_nsec &&
+            v1->ctime == v2->ctime && v1->ctime_nsec == v2->ctime_nsec);
+}
+
+/* find the shared PE mapping for a given mapping, unless the file changed since it was made */
+static struct shared_map *get_shared_file( struct fd *fd, const struct file_version *version )
 {
     struct shared_map *ptr;
 
     LIST_FOR_EACH_ENTRY( ptr, &shared_map_list, struct shared_map, entry )
-        if (is_same_file_fd( ptr->fd, fd ))
+        if (is_same_file_fd( ptr->fd, fd ) && is_same_file_version( &ptr->version, version ))
             return (struct shared_map *)grab_object( ptr );
     return NULL;
 }
@@ -592,18 +664,117 @@ static int find_committed_range( struct memory_view *view, file_pos_t start, mem
     return 0;
 }
 
+/* check if a read-only section gets a copy in the shared file, and get the range of its data in
+ * the image file, computed as map_image_into_view() does in the client */
+static int is_copied_section( const IMAGE_SECTION_HEADER *sec, size_t align_mask, file_pos_t file_size,
+                              mem_size_t image_size, struct section_copy *copy )
+{
+    static const unsigned int sector_align = 0x1ff;
+    mem_size_t map_size, start, size;
+
+    if (sec->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) return 0;
+    if (!sec->PointerToRawData || sec->PointerToRawData >= file_size) return 0;
+    if (sec->VirtualAddress & host_page_mask) return 0;  /* the client can't map it on a host page */
+
+    map_size = round_size( sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData, align_mask );
+    start = sec->PointerToRawData & ~sector_align;
+    size = round_size( (mem_size_t)sec->SizeOfRawData + (sec->PointerToRawData & sector_align), sector_align );
+    if (size > map_size) size = map_size;
+
+    if (!(start & host_page_mask)) return 0;  /* the client maps it from the image file */
+    if (size < SECTION_COPY_MIN_SIZE) return 0;
+    if (start + size > round_size( file_size, sector_align )) return 0;  /* truncated file */
+    if (sec->VirtualAddress > image_size || map_size > image_size - sec->VirtualAddress) return 0;
+
+    copy->rva        = sec->VirtualAddress;
+    copy->file_start = start;
+    copy->file_size  = size;
+    return 1;
+}
+
+/* copy a range of the image file into the shared temp file, until done or out of time;
+ * return 1 when done, 0 on error, -1 when out of time */
+static int copy_file_data( int fd, off_t read_pos, int shared_fd, off_t write_pos, mem_size_t size,
+                           char *buffer, size_t buffer_size, timeout_t deadline, mem_size_t *copied )
+{
+    while (size)
+    {
+        ssize_t res;
+
+        if (monotonic_counter() > deadline) return -1;
+        if ((res = pread( fd, buffer, min( size, buffer_size ), read_pos )) <= 0)
+        {
+            if (res == -1 && errno == EINTR) continue;
+            return 0;  /* the file was truncated meanwhile */
+        }
+        if (pwrite( shared_fd, buffer, res, write_pos ) != res) return 0;
+        read_pos += res;
+        write_pos += res;
+        size -= res;
+        *copied += res;
+    }
+    return 1;
+}
+
+/* Copy the read-only sections of an image into its shared temp file. This is done when the image
+ * is mapped while a mapping of it is still there: then two processes share the copies, and the
+ * image data is in the cache, read by the first one. The server serves no other request meanwhile,
+ * so at each mapping it copies for a limited time, until the copies are done. Their table comes
+ * last: the clients find it only once all copies are in place. */
+static void copy_image_sections( struct shared_map *shared, int fd, file_pos_t file_size )
+{
+    static const size_t buffer_size = 0x100000;
+    struct section_copy_header header = { SECTION_COPY_MAGIC, shared->nb_copies };
+    ssize_t table_size = shared->nb_copies * sizeof(*shared->copies);
+    timeout_t deadline = monotonic_counter() + SECTION_COPY_MAX_TIME * (TICKS_PER_SEC / 1000);
+    int res = 1, shared_fd = get_file_unix_fd( shared->file );
+    mem_size_t start = 0;
+    char *buffer = NULL;
+    unsigned int i;
+
+    if (shared_fd == -1 || !(buffer = malloc( buffer_size ))) res = 0;
+
+    for (i = 0; res > 0 && i < shared->nb_copies; i++)
+    {
+        const struct section_copy *copy = &shared->copies[i];
+        /* what is past the end of the file stays zero, as the client reads it */
+        mem_size_t size = min( copy->file_size, file_size - copy->file_start );
+
+        if (shared->copied < start + size)
+        {
+            mem_size_t skip = shared->copied - start;
+            res = copy_file_data( fd, copy->file_start + skip, shared_fd, copy->pos + skip, size - skip,
+                                  buffer, buffer_size, deadline, &shared->copied );
+        }
+        start += size;
+    }
+    free( buffer );
+    if (res == -1) return;  /* out of time, go on at the next mapping */
+
+    if (res && pwrite( shared_fd, shared->copies, table_size, shared->table_pos + sizeof(header) ) == table_size)
+        res = pwrite( shared_fd, &header, sizeof(header), shared->table_pos ) == sizeof(header);
+    else res = 0;
+    if (!res && shared_fd != -1) ftruncate( shared_fd, shared->shared_size );  /* do without the copies */
+
+    free( shared->copies );
+    shared->copies = NULL;
+    shared->nb_copies = 0;
+}
+
 /* allocate and fill the temp file for a shared PE image mapping */
-static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
+static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd, const struct stat *st,
                                  IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
 {
     struct shared_map *shared;
     struct file *file;
-    unsigned int i;
-    mem_size_t total_size;
+    struct file_version version;
+    struct section_copy *copies = NULL;
+    unsigned int i, nb_copies = 0;
+    mem_size_t total_size, shared_size, table_pos = 0;
     size_t file_size, map_size, max_size;
     off_t shared_pos, read_pos, write_pos;
     char *buffer = NULL;
-    int shared_fd;
+    int shared_fd = -1;
     long toread;
     char tmp_name[16];
 
@@ -620,16 +791,74 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
             total_size += map_size;
         }
     }
-    if (!total_size) return 1;  /* nothing to do */
+    shared_size = total_size;
 
-    if ((mapping->shared = get_shared_file( mapping->fd ))) return 1;
+    /* the copies of read-only sections follow, after their table */
 
-    /* create a temp file for the mapping */
+    if (nb_sec && (copies = malloc( nb_sec * sizeof(*copies) )))
+    {
+        for (i = 0; i < nb_sec; i++)
+        {
+            if (!is_copied_section( &sec[i], align_mask, st->st_size, mapping->image.map_size,
+                                    &copies[nb_copies] )) continue;
+            copies[nb_copies++].section = i;
+        }
+    }
+    if (nb_copies)
+    {
+        mem_size_t copies_size = 0;
 
-    if ((shared_fd = create_temp_file( total_size, tmp_name )) == -1) return 0;
+        table_pos = round_size( shared_size, host_page_mask );
+        total_size = round_size( table_pos + sizeof(struct section_copy_header) + nb_copies * sizeof(*copies),
+                                 host_page_mask );
+        for (i = 0; i < nb_copies; i++)
+        {
+            copies[i].pos = total_size + copies_size;
+            copies_size += round_size( copies[i].file_size, host_page_mask );
+        }
+        /* sections that don't fit in the image together overlap; leave such images alone */
+        if (copies_size > mapping->image.map_size)
+        {
+            nb_copies = 0;
+            total_size = shared_size;
+        }
+        else total_size += copies_size;
+    }
+
+    if (!total_size)  /* nothing to do */
+    {
+        free( copies );
+        return 1;
+    }
+
+    get_file_version( st, &version );
+    if ((mapping->shared = get_shared_file( mapping->fd, &version )))
+    {
+        if (mapping->shared->nb_copies) copy_image_sections( mapping->shared, fd, st->st_size );
+        free( copies );
+        return 1;
+    }
+
+    /* create a temp file for the mapping, with room for the copies */
+
+    if (nb_copies && (shared_fd = create_temp_file( total_size, tmp_name )) == -1)
+    {
+        clear_error();  /* do without the copies */
+        nb_copies = 0;
+        if (!(total_size = shared_size))
+        {
+            free( copies );
+            return 1;
+        }
+    }
+    if (shared_fd == -1 && (shared_fd = create_temp_file( total_size, tmp_name )) == -1)
+    {
+        free( copies );
+        return 0;
+    }
     if (!(file = create_file_for_fd( shared_fd, FILE_GENERIC_READ|FILE_GENERIC_WRITE, 0 ))) goto error;
 
-    if (!(buffer = malloc( max_size ))) goto error;
+    if (max_size && !(buffer = malloc( max_size ))) goto error;
 
     /* copy the shared sections data into the temp file */
 
@@ -661,6 +890,13 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
     if (!(shared = alloc_object( &shared_map_ops ))) goto error;
     shared->fd = (struct fd *)grab_object( mapping->fd );
     shared->file = file;
+    shared->version = version;
+    shared->copies = nb_copies ? copies : NULL;
+    shared->nb_copies = nb_copies;
+    shared->copied = 0;
+    shared->table_pos = table_pos;
+    shared->shared_size = shared_size;
+    if (!nb_copies) free( copies );
     strcpy( shared->tmp_name, tmp_name );
     list_add_head( &shared_map_list, &shared->entry );
     mapping->shared = shared;
@@ -671,6 +907,7 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
     if (file) release_object( file );
     unlink_temp_file( tmp_name );
     free( buffer );
+    free( copies );
     return 0;
 }
 
@@ -823,11 +1060,12 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIREC
 }
 
 /* retrieve the mapping parameters for an executable (PE) image */
-static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_size, int unix_fd )
+static unsigned int get_image_params( struct mapping *mapping, const struct stat *st, int unix_fd )
 {
     static const char builtin_signature[] = "Wine builtin DLL";
     static const char fakedll_signature[] = "Wine placeholder DLL";
 
+    file_pos_t file_size = st->st_size;
     IMAGE_COR20_HEADER clr;
     IMAGE_SECTION_HEADER *sec;
     struct
@@ -1039,7 +1277,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
             mapping->image.is_hybrid = !!cfg.cfg64.CHPEMetadataPointer;
     }
 
-    if (build_shared_mapping( mapping, align_mask, unix_fd, sec, nt.FileHeader.NumberOfSections ))
+    if (build_shared_mapping( mapping, align_mask, unix_fd, st, sec, nt.FileHeader.NumberOfSections ))
         ret = STATUS_SUCCESS;
 
 done:
@@ -1125,7 +1363,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
         }
         if (data->flags & SEC_IMAGE)
         {
-            unsigned int err = get_image_params( mapping, st.st_size, unix_fd );
+            unsigned int err = get_image_params( mapping, &st, unix_fd );
             if (!err) return true;
             set_error( err );
             goto error;
