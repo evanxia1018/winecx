@@ -1113,7 +1113,92 @@ static void layer_log(CAMetalLayer *layer)
 }
 
 
+/* WINEMAC_LAYER_8BIT=1 (per game): a 10-bit SDR layer (MTLPixelFormatRGB10A2Unorm or BGR10A2Unorm, as D3DMetal
+   makes for Unreal Engine 5's default back buffer) becomes 8-bit BGRA8Unorm while its colorspace is sRGB and it
+   doesn't want extended dynamic range: macOS composites the 10-bit layer and shows its frames on its own 4.17 ms
+   steps, an 8-bit one covering the screen can go direct to the display (and follow the frames in macOS's full
+   screen). HDR layers (PQ or any other colorspace, or EDR) keep their format. D3DMetal sets the format, colorspace
+   and EDR flag in any order, so each of them decides again. */
+static BOOL layer_8bit(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *s = getenv("WINEMAC_LAYER_8BIT");
+        enabled = s && atoi(s) == 1;
+    }
+    return enabled;
+}
+
+static BOOL layer_log_formats(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("WINEMAC_LOG_LAYERS") != NULL;
+    return enabled;
+}
+
+static BOOL colorspace_is_srgb(CGColorSpaceRef cs)
+{
+    CFStringRef name = cs ? CGColorSpaceCopyName(cs) : NULL;
+    BOOL ret = name && CFEqual(name, kCGColorSpaceSRGB);
+    if (name) CFRelease(name);
+    return ret;
+}
+
 @implementation WineMetalLayer
+{
+    MTLPixelFormat requested_format;
+    BOOL format_requested;
+}
+
+    - (void) applyFormatOverride
+    {
+        MTLPixelFormat want, now;
+        CGColorSpaceRef cs;
+
+        if (!format_requested) return;
+        want = requested_format;
+        cs = self.colorspace;
+        if ((want == MTLPixelFormatRGB10A2Unorm || want == MTLPixelFormatBGR10A2Unorm) &&
+            colorspace_is_srgb(cs) && !self.wantsExtendedDynamicRangeContent)
+            want = MTLPixelFormatBGRA8Unorm;
+        now = [super pixelFormat];
+        if (now == want) return;
+        [super setPixelFormat:want];
+        if (layer_log_formats())
+        {
+            CFStringRef name = cs ? CGColorSpaceCopyName(cs) : NULL;
+            fprintf(stderr, "winemac layers: %p pixel format %lu -> %lu (requested %lu, colorspace %s, edr %d)\n",
+                    self, (unsigned long)now, (unsigned long)want, (unsigned long)requested_format,
+                    name ? [(NSString *)name UTF8String] : (cs ? "unnamed" : "none"),
+                    self.wantsExtendedDynamicRangeContent);
+            if (name) CFRelease(name);
+        }
+    }
+
+    - (void) setPixelFormat:(MTLPixelFormat)format
+    {
+        if (!layer_8bit())
+        {
+            [super setPixelFormat:format];
+            return;
+        }
+        requested_format = format;
+        format_requested = YES;
+        [self applyFormatOverride];
+    }
+
+    - (void) setColorspace:(CGColorSpaceRef)colorspace
+    {
+        [super setColorspace:colorspace];
+        if (layer_8bit()) [self applyFormatOverride];
+    }
+
+    - (void) setWantsExtendedDynamicRangeContent:(BOOL)wants
+    {
+        [super setWantsExtendedDynamicRangeContent:wants];
+        if (layer_8bit()) [self applyFormatOverride];
+    }
 
     /* WINEMAC_METAL_MAX_DRAWABLES=2: at most 2 drawables instead of CAMetalLayer's 3,
      * whatever D3DMetal asks for. A game whose frames are paced by the display (D3D's
@@ -1185,6 +1270,16 @@ static void layer_log(CAMetalLayer *layer)
         }
 
         id<CAMetalDrawable> drawable = [super nextDrawable];
+        if (drawable && layer_log_formats())
+        {
+            static MTLPixelFormat logged;
+            if (drawable.texture.pixelFormat != logged)
+            {
+                logged = drawable.texture.pixelFormat;
+                fprintf(stderr, "winemac layers: %p drawable texture format %lu (layer %lu)\n", self,
+                        (unsigned long)logged, (unsigned long)[super pixelFormat]);
+            }
+        }
         if (pace_id && drawable)
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) { pacer_presented(pace_id, shown.presentedTime); }];
         return drawable;
