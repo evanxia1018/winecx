@@ -1023,6 +1023,12 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                     if (asprintf( &value, "%s%sd3dm/%s/shaders.cache/", root,
                                   *root && root[strlen( root ) - 1] != '/' ? "/" : "", name ) >= 0)
                         setenv( "WINE_METAL_SHADER_CACHE", value, 1 );
+                    /* as CrossOver sets it for its D3DMetal bottles: win32u then reports hardware
+                       GPU scheduling (CW HACK 24905), without which NVIDIA Streamline drops DLSS
+                       frame generation (sl.dlss_g.dll), which D3DMetal runs on MetalFX frame
+                       interpolation. A value set already stays; WINE_EXE_ENV below can still
+                       change it. */
+                    setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "d3dmetal", 0 );
                 }
 
                 /* WINE_EXE_ENV: more variables for some exes only, as
