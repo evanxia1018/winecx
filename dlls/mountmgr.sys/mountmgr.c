@@ -407,6 +407,9 @@ static void device_op( void )
     case REMOVE_DEVICE:
         if (!remove_dos_device( -1, info.udi )) remove_volume( info.udi );
         break;
+    case REMOVE_VOLUME:
+        remove_volume( info.udi );
+        break;
     }
 }
 

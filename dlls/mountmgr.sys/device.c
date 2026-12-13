@@ -1263,7 +1263,14 @@ NTSTATUS remove_volume( const char *udi )
     LIST_FOR_EACH_ENTRY( volume, &volumes_list, struct volume, entry )
     {
         if (!volume->udi || strcmp( udi, volume->udi )) continue;
+        grab_volume( volume );
         set_volume_udi( volume, NULL );
+        /* a drive defined by hand may still use the volume: forget the device, which is gone,
+           so that the disk is matched by its mount point again when it comes back, under
+           whatever device name it gets then */
+        free( volume->device->unix_device );
+        volume->device->unix_device = NULL;
+        release_volume( volume );
         status = STATUS_SUCCESS;
         break;
     }

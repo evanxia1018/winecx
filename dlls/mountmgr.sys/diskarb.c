@@ -198,6 +198,7 @@ static void disappeared_callback( DADiskRef disk, void *context )
     CFDictionaryRef dict = DADiskCopyDescription( disk );
     const void *ref;
     char device[100];
+    BOOL removable = FALSE;
 
     if (!dict) return;
 
@@ -208,7 +209,12 @@ static void disappeared_callback( DADiskRef disk, void *context )
 
     TRACE( "got unmount notification for '%s'\n", device );
 
-    queue_device_op( REMOVE_DEVICE, device, NULL, NULL, 0, NULL, NULL, NULL, NULL );
+    if ((ref = CFDictionaryGetValue( dict, CFSTR("DAMediaRemovable") )))
+        removable = CFBooleanGetValue( ref );
+
+    /* only removable media got a drive letter when they appeared; a fixed disk only got a
+       volume, possibly the one of a drive defined for its mount point, which must stay */
+    queue_device_op( removable ? REMOVE_DEVICE : REMOVE_VOLUME, device, NULL, NULL, 0, NULL, NULL, NULL, NULL );
 
 done:
     CFRelease( dict );

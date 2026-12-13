@@ -25,7 +25,8 @@ enum device_op
 {
     ADD_DOS_DEVICE,
     ADD_VOLUME,
-    REMOVE_DEVICE
+    REMOVE_DEVICE,
+    REMOVE_VOLUME
 };
 
 struct device_info
