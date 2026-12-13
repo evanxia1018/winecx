@@ -111,29 +111,6 @@
  * wrong all the time: check a game's log first. WINEMAC_PACE_LOG=1 prints the waits and
  * the time from start to screen every 2 s.
  *
- * WINEMAC_PACE_DRAIN=1 (with WINEMAC_PACE_QUEUE): the gate also works with frame generation
- * (DLSS-G through NVIDIA Streamline, which D3DMetal runs on MetalFX's frame interpolator).
- * Black Myth: Wukong's game thread, render thread and RHI thread each wait for Streamline's
- * presentation, so with frame generation a frame's GPU work starts about three frames after
- * its game thread started it (78 of the 102 ms from a frame's start to the screen, of which
- * the threads' own work is 19), and the gate never held: it counts frames by drawables, of
- * which there are two a frame (an interpolated one and the real one), and lines its counts
- * up by taking the frame that starts as the next one presented. So while MetalFX interpolates
- * frames, frames are counted by its interpolations (one a game frame), a frame's GPU work is
- * done when the command buffer with its interpolation is, and the counts are lined up by
- * draining as WINEMAC_PACE_FPS does, waiting 80 ms and more for any frame still between the
- * game's threads (with 1.5 GPU frames a drain could end before one, and the gate held no
- * frame). The checks of the GPU's queue, which can't see those frames, are off; a few waits
- * in a row that run out (the GPU's slow frames) don't drain again (a 100 ms hitch each); and
- * a pump soon after a frame's start isn't another start (Wukong at its own frame limit pumps
- * again 2.5 ms after some starts: counted, every frame waited for the one just before it,
- * 110 -> 35 fps). Without frame generation nothing changes. Measured with K = 2 at the user's
- * save (DLSS 540 + frame generation, 20 camera turns, input to screen): on a projector at 120
- * Hz (the game at 45-60 fps) 93 -> 78 ms over three runs each, 111 fps and the same frame
- * intervals; on the MacBook's display (40 fps, before the last two fixes) 119 -> 104 ms, 80 ->
- * 78 fps. Without frame generation 65 ms both. Wukong shows a camera turn a game frame after
- * the one that read the input, with frame generation or without.
- *
  * WINEMAC_PACE_LOG=1 prints the pacing every 2 s, 2 also every frame (pump, start,
  * present, gpu done, shown), 3 every pump with its flags; WINEMAC_PACE_DRY=1 measures and
  * logs without holding the game; WINEMAC_PACE_SPIN=1 spins instead of sleeping in the hold.
@@ -144,7 +121,6 @@ static struct
     pthread_cond_t gpu_cond;    /* signalled when a frame's GPU work is done */
     double fps;                 /* 0: off */
     int queue;                  /* WINEMAC_PACE_QUEUE: frames in flight, 0: off */
-    int drain;                  /* WINEMAC_PACE_DRAIN: line the counts up by draining, as WINEMAC_PACE_FPS does */
     int dry, log, spin;
     double period;              /* the display's refresh period, s */
     int beats;                  /* refreshes per frame */
@@ -162,7 +138,6 @@ static struct
     uint64_t shown_id;          /* the latest frame on screen */
     double shown_time;
     double released;            /* when the latest frame was let start */
-    double start_iv;            /* average time between frame starts, s */
     double release[64];         /* when frame id % 64 was let start */
     double presented[64];       /* when frame id % 64 asked for its drawable */
     double gpu_done[64];        /* when frame gpu_done_id[id % 64]'s GPU work was done */
@@ -170,15 +145,6 @@ static struct
     uint64_t gpu_done_max;      /* the latest frame whose GPU work is done */
     double gpu_done_time;       /* when */
     double gpu_frame;           /* average time between frames' GPU work done, s */
-    int fg;                     /* WINEMAC_PACE_QUEUE: frames counted by frame interpolations, not drawables */
-    uint64_t interps;           /* frame interpolations encoded: with frame generation, game frames sent */
-    double interp_at;           /* when the latest was */
-    uint64_t interps_done;      /* the latest interpolation whose GPU work is done */
-    double interp_done_time;    /* when */
-    double interp_frame;        /* average time between interpolations' GPU work done, s */
-    struct { void *cb; uint64_t frame; } interp_cbs[8];  /* Metal 4 command buffers with an interpolation, not committed */
-    int interp_cbs_used;
-    uint64_t fg_shown;          /* with frame generation: the latest frame on screen (as tagged by its drawables) */
     int queue_timeouts;         /* frames in a row that waited for the GPU as long as allowed */
     int run_ahead, run_behind;  /* WINEMAC_PACE_QUEUE: starts in a row that look counted one ahead / behind */
     double slack[128];          /* from GPU work done to refresh, of the latest frames on time */
@@ -236,8 +202,6 @@ static void pacer_init(void)
     s = getenv("WINEMAC_PACE_QUEUE");
     pacer.queue = s && !pacer.fps ? atoi(s) : 0;
     if (pacer.queue < 1 || pacer.queue > 4) pacer.queue = 0;
-    s = getenv("WINEMAC_PACE_DRAIN");
-    pacer.drain = pacer.queue && s && atoi(s) == 1;
     s = getenv("WINEMAC_PACE_LOG");
     pacer.log = s ? atoi(s) : 0;
     s = getenv("WINEMAC_PACE_DRY");
@@ -347,29 +311,8 @@ static uint64_t queue_need(uint64_t id)
     return id > (uint64_t)pacer.queue ? id - pacer.queue : 0;
 }
 
-/* lock held. WINEMAC_PACE_QUEUE's frames sent to the GPU and done there: drawables, or with
-   frame generation interpolations */
-static uint64_t queue_sent(void)
-{
-    return pacer.fg ? pacer.interps : pacer.presents;
-}
-
-static uint64_t queue_done(void)
-{
-    return pacer.fg ? pacer.interps_done : pacer.gpu_done_max;
-}
-
-/* lock held: WINEMAC_PACE_DRAIN applies (with frame generation only: without it the frame that starts
-   is the next presented, and the checks of the GPU's queue line the counts up again) */
-static BOOL queue_drains(void)
-{
-    return pacer.drain && pacer.fg;
-}
-
-/* A drawable is being asked for: a frame is being presented. Returns its id; *frame: with
-   frame generation the game frame it shows, the latest whose GPU work is done (Streamline's
-   present thread asks for a frame's drawables once it is) */
-static uint64_t pacer_frame_presenting(uint64_t *frame)
+/* A drawable is being asked for: a frame is being presented. Returns its id. */
+static uint64_t pacer_frame_presenting(void)
 {
     double now = host_seconds();
     uint64_t id;
@@ -393,13 +336,9 @@ static uint64_t pacer_frame_presenting(uint64_t *frame)
     id = ++pacer.presents;
     pacer.presented_at = now;
     pacer.presented[id % 64] = now;
-    *frame = pacer.fg ? pacer.interps_done : 0;
     pacer_realign(id);
     pthread_mutex_unlock(&pacer.lock);
-    if (pacer.log >= 2 && *frame)
-        fprintf(stderr, "winemac pace: %.3f present %llu, frame %llu\n", log_ms(now), (unsigned long long)id,
-                (unsigned long long)*frame);
-    else if (pacer.log >= 2)
+    if (pacer.log >= 2)
         fprintf(stderr, "winemac pace: %.3f present %llu\n", log_ms(now), (unsigned long long)id);
     return id;
 }
@@ -418,23 +357,11 @@ static double pacer_needed_slack(void)
     return d[n / 20];
 }
 
-/* Frame id reached the screen at t (presentedTime; 0 if it never did); with frame generation
-   it shows game frame frame. */
-static void pacer_presented(uint64_t id, uint64_t frame, double t)
+/* Frame id reached the screen at t (presentedTime; 0 if it never did). */
+static void pacer_presented(uint64_t id, double t)
 {
     pthread_mutex_lock(&pacer.lock);
     pacer.retired++;
-    /* with frame generation, start to screen is to the first drawable of a game frame (the
-       interpolated one, half way there) */
-    if (t > 0 && pacer.fg && frame > pacer.fg_shown)
-    {
-        if (pacer.release[frame % 64] > 0 && t > pacer.release[frame % 64] && t - pacer.release[frame % 64] < 0.5)
-        {
-            pacer.log_latency += t - pacer.release[frame % 64];
-            pacer.log_frames++;
-        }
-        pacer.fg_shown = frame;
-    }
     if (t > 0 && id > pacer.shown_id)
     {
         double frame = pacer.beats * pacer.period;
@@ -487,7 +414,7 @@ static void pacer_presented(uint64_t id, uint64_t frame, double t)
                     pacer.lead = fmax(pacer.lead - pacer.lead_down, -3 * frame);
             }
         }
-        if (!pacer.fg && pacer.release[id % 64] > 0 && t > pacer.release[id % 64] && t - pacer.release[id % 64] < 0.5)
+        if (pacer.release[id % 64] > 0 && t > pacer.release[id % 64] && t - pacer.release[id % 64] < 0.5)
         {
             pacer.log_latency += t - pacer.release[id % 64];
             pacer.log_frames++;
@@ -500,11 +427,9 @@ static void pacer_presented(uint64_t id, uint64_t frame, double t)
         if (pacer.log && t - pacer.log_time >= 2)
         {
             if (pacer.log_time && pacer.queue)
-                fprintf(stderr, "winemac pace: queue %d%s%s, GPU frame %.1f ms, %u held (%.1f ms), %u not, %u timed out, "
+                fprintf(stderr, "winemac pace: queue %d%s, GPU frame %.1f ms, %u held (%.1f ms), %u not, %u timed out, "
                         "%.2f frames ahead of the screen at start, start to screen %.1f ms, %u drains (%.0f ms)\n",
-                        pacer.queue, pacer.dry ? " (dry run)" : "",
-                        pacer.fg ? " (frame generation: frames counted by interpolations)" : "",
-                        (pacer.fg ? pacer.interp_frame : pacer.gpu_frame) * 1000, pacer.log_held,
+                        pacer.queue, pacer.dry ? " (dry run)" : "", pacer.gpu_frame * 1000, pacer.log_held,
                         pacer.log_held ? pacer.log_wait * 1000 / pacer.log_held : 0, pacer.log_free, pacer.log_timeouts,
                         pacer.log_held + pacer.log_free ? pacer.log_ahead / (pacer.log_held + pacer.log_free) : 0,
                         pacer.log_frames ? pacer.log_latency * 1000 / pacer.log_frames : 0, pacer.log_drains,
@@ -570,52 +495,22 @@ void macdrv_pace_pump(unsigned int flags)
         pthread_mutex_unlock(&pacer.lock);
         return;
     }
-    /* WINEMAC_PACE_DRAIN: nor one soon after the frame's start (Black Myth: Wukong at its own frame limit
-       pumps again 2.5 ms after some starts: counted, every later frame waited for the one just before it) */
-    if (queue_drains() && pacer.in_step && pacer.start_iv > 0 && now - pacer.released < 0.4 * pacer.start_iv)
-    {
-        pthread_mutex_unlock(&pacer.lock);
-        if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f pump %.1f ms after the start, not a frame\n",
-                                    log_ms(now), (now - pacer.released) * 1000);
-        return;
-    }
-    /* WINEMAC_PACE_DRAIN: frame generation on (an interpolation in the latest 0.25 s, and the
-       GPU seen to finish them) or off: count the frames the other way from now on */
-    if (pacer.queue && pacer.drain)
-    {
-        int fg = pacer.interps && now - pacer.interp_at < 0.25 && now - pacer.interp_done_time < 0.5;
-        if (fg != pacer.fg)
-        {
-            pacer.fg = fg;
-            pacer.in_step = 0;
-            pacer.queue_timeouts = 0;
-            if (pacer.log) fprintf(stderr, "winemac pace: frame generation %s: frames counted by %s\n",
-                                   fg ? "on" : "off", fg ? "interpolations" : "drawables");
-        }
-    }
     if (pacer.in_step)
     {
-        uint64_t sent = pacer.queue ? queue_sent() : pacer.presents;
-        double iv = now - pacer.released;
-
-        if (iv > 0.004 && iv < 0.2) pacer.start_iv = pacer.start_iv ? pacer.start_iv + (iv - pacer.start_iv) * 0.1 : iv;
         id = ++pacer.starts;
         /* the frame just started shows as id: by now the game presented the frame before
            it, or one or two before that (presented once the next started; asked for a bit
            after Present) - else counts are out of step (a frame without a pump, a pump
            that isn't a frame) */
-        if (sent >= id || sent + 4 < id) pacer.in_step = 0;
-        /* WINEMAC_PACE_DRAIN: frames of the game's own pipeline between its start and its present may be
-           up to K and the frame waited for */
-        if (queue_drains()) pacer.in_step = !(sent >= id || sent + pacer.queue + 3 < id);
+        if (pacer.presents >= id || pacer.presents + 4 < id) pacer.in_step = 0;
     }
-    if (!pacer.in_step && pacer.queue && !queue_drains())
+    if (!pacer.in_step && pacer.queue)
     {
         /* WINEMAC_PACE_QUEUE: no drain (holding the game up to 0.5 s each time, over and
            over in The Witcher 3's menus at 130 fps, where a frame's drawable comes after the
            next frame starts): this frame shows as the next drawable. If one is still on its
            way, or a start is counted that wasn't one, the GPU's queue below tells */
-        id = pacer.starts = queue_sent() + 1;
+        id = pacer.starts = pacer.presents + 1;
         pacer.first_id = id;
         pacer.in_step = 1;
         pacer.run_ahead = pacer.run_behind = 0;
@@ -628,16 +523,8 @@ void macdrv_pace_pump(unsigned int flags)
 
         if (!pacer.dry)
         {
-            /* until every frame presented is on screen and none came for 2 frames (WINEMAC_PACE_DRAIN:
-               and every frame interpolated is done, none for 1.5 GPU frames: a game's frames can be two
-               or three between its threads before the first is presented) */
-            double quiet = 2 * frame, g = pacer.fg ? pacer.interp_frame : pacer.gpu_frame;
-            /* a frame still between the game's threads comes out up to a whole frame's way later (Black Myth:
-               Wukong with frame generation: 50-60 ms from its start to its interpolation; with 1.5 GPU frames
-               a drain could end before it, and the gate then never held) */
-            if (queue_drains()) quiet = fmax(quiet, fmax(0.08, 3 * (g > 0 && g < 0.1 ? g : 0.03)));
-            while (!(empty = pacer.presents == pacer.retired && now - pacer.presented_at > quiet &&
-                             (!pacer.fg || (pacer.interps == pacer.interps_done && now - pacer.interp_at > quiet))) &&
+            /* until every frame presented is on screen and none came for 2 frames */
+            while (!(empty = pacer.presents == pacer.retired && now - pacer.presented_at > 2 * frame) &&
                    now - start < 0.5)
             {
                 pthread_mutex_unlock(&pacer.lock);
@@ -656,10 +543,9 @@ void macdrv_pace_pump(unsigned int flags)
                 return;
             }
         }
-        id = pacer.starts = (pacer.queue ? queue_sent() : pacer.presents) + 1;
+        id = pacer.starts = pacer.presents + 1;
         pacer.first_id = id;
         pacer.was_held[id % 64] = 1;
-        pacer.queue_timeouts = 0;
         pacer.in_step = 1;
         pacer.released = pacer.pumped = pacer.release[id % 64] = now;
         pthread_mutex_unlock(&pacer.lock);
@@ -674,16 +560,14 @@ void macdrv_pace_pump(unsigned int flags)
            seen to be done (and for 1.5 GPU frames at most); handle sent messages meanwhile, as
            below. Four waits in a row that ran out: the counts may be out of step, line them up
            again */
-        uint64_t need = queue_need(id), shown = pacer.fg ? pacer.fg_shown : pacer.shown_id;
-        double gpu_frame = pacer.fg ? pacer.interp_frame : pacer.gpu_frame;
-        double limit = now + fmin(fmax(1.5 * gpu_frame, 0.004), 0.1), started = now;
-        BOOL gate = !pacer.dry && queue_done() && now - (pacer.fg ? pacer.interp_done_time : pacer.gpu_done_time) < 0.5;
-        BOOL timed_out = FALSE;
+        uint64_t need = queue_need(id);
+        double limit = now + fmin(fmax(1.5 * pacer.gpu_frame, 0.004), 0.1), started = now;
+        BOOL gate = !pacer.dry && pacer.gpu_done_max && now - pacer.gpu_done_time < 0.5, timed_out = FALSE;
 
-        if (shown && id > shown) pacer.log_ahead += id - shown;
+        if (pacer.shown_id && id > pacer.shown_id) pacer.log_ahead += id - pacer.shown_id;
         pacer.held_id = id;
-        pacer.was_held[id % 64] = gate && queue_done() < need;
-        while (gate && queue_done() < (need = queue_need(pacer.held_id)))
+        pacer.was_held[id % 64] = gate && pacer.gpu_done_max < need;
+        while (gate && pacer.gpu_done_max < (need = queue_need(pacer.held_id)))
         {
             struct timespec ts = { 0, 0 };
 
@@ -705,9 +589,7 @@ void macdrv_pace_pump(unsigned int flags)
         if (timed_out)
         {
             pacer.log_timeouts++;
-            /* WINEMAC_PACE_DRAIN: a few waits in a row that run out are the GPU's slow frames, not counts out
-               of step (each drain is a 100 ms hitch): only twelve */
-            if (++pacer.queue_timeouts >= (queue_drains() ? 12 : 4))
+            if (++pacer.queue_timeouts >= 4)
             {
                 pacer.in_step = 0;
                 pacer.queue_timeouts = 0;
@@ -725,12 +607,11 @@ void macdrv_pace_pump(unsigned int flags)
            and frames aren't held at all. Count the starts again. Waits that time out don't
            count: the frame waited for was late on the CPU side (a stall). */
         {
-            uint64_t q = queue_sent() - queue_done();
+            uint64_t q = pacer.presents - pacer.gpu_done_max;
             BOOL held = pacer.was_held[pacer.held_id % 64];
 
-            /* not with WINEMAC_PACE_DRAIN: frames still between the game's threads aren't in the GPU's queue */
-            pacer.run_ahead = !queue_drains() && held && !timed_out && !q ? pacer.run_ahead + 1 : 0;
-            pacer.run_behind = !queue_drains() && gate && !timed_out && q >= (uint64_t)pacer.queue ? pacer.run_behind + 1 : 0;
+            pacer.run_ahead = held && !timed_out && !q ? pacer.run_ahead + 1 : 0;
+            pacer.run_behind = gate && !timed_out && q >= (uint64_t)pacer.queue ? pacer.run_behind + 1 : 0;
             if (pacer.run_ahead >= 2 || pacer.run_behind >= 4)
             {
                 int by = pacer.run_ahead >= 2 ? 1 : -1;
@@ -1037,90 +918,6 @@ static void pacer_gpu_done(uint64_t id, double t)
     if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f gpu done %llu\n", log_ms(t), (unsigned long long)id);
 }
 
-/* WINEMAC_PACE_QUEUE with frame generation: interpolation id's GPU work was done at t */
-static void pacer_interp_done(uint64_t id, double t)
-{
-    pthread_mutex_lock(&pacer.lock);
-    if (id > pacer.interps_done)
-    {
-        double iv = t - pacer.interp_done_time;
-        if (id == pacer.interps_done + 1 && pacer.interp_done_time && iv > 0 && iv < 0.25)
-            pacer.interp_frame = pacer.interp_frame ? pacer.interp_frame + (iv - pacer.interp_frame) * 0.1 : iv;
-        pacer.interps_done = id;
-        pacer.interp_done_time = t;
-        pthread_cond_broadcast(&pacer.gpu_cond);
-    }
-    pthread_mutex_unlock(&pacer.lock);
-    if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f interpolation done %llu\n", log_ms(t), (unsigned long long)id);
-}
-
-/* MetalFX's frame interpolator encoded a frame into command buffer cb: a game frame was sent
-   to the GPU. A Metal 3 command buffer tells when it is done; a Metal 4 one is remembered
-   until it is committed (pacer_interp_committed) */
-static void pacer_interpolating(id cb)
-{
-    double now = host_seconds();
-    uint64_t frame;
-    BOOL metal3 = [cb respondsToSelector:@selector(addCompletedHandler:)];
-
-    pthread_mutex_lock(&pacer.lock);
-    frame = ++pacer.interps;
-    pacer.interp_at = now;
-    if (!metal3)
-    {
-        if (!pacer.interp_cbs[frame % 8].cb) __atomic_add_fetch(&pacer.interp_cbs_used, 1, __ATOMIC_RELAXED);
-        pacer.interp_cbs[frame % 8].cb = (void *)cb;
-        pacer.interp_cbs[frame % 8].frame = frame;
-    }
-    pthread_mutex_unlock(&pacer.lock);
-    if (metal3)
-        [(id<MTLCommandBuffer>)cb addCompletedHandler:^(id<MTLCommandBuffer> done) { pacer_interp_done(frame, host_seconds()); }];
-    if (pacer.log >= 2) fprintf(stderr, "winemac pace: %.3f interpolation %llu\n", log_ms(now), (unsigned long long)frame);
-}
-
-/* Metal 4 command buffers are being committed to queue: if one has an interpolation, an event
-   the queue signals right after them tells when its GPU work is done */
-static void pacer_interp_committed(id queue, const id *buffers, NSUInteger count)
-{
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static MTLSharedEventListener *listener;
-    static char event_key;
-    static uint64_t value;
-    id<MTLSharedEvent> event;
-    uint64_t frame = 0;
-    NSUInteger i, j;
-
-    if (!__atomic_load_n(&pacer.interp_cbs_used, __ATOMIC_RELAXED)) return;
-    pthread_mutex_lock(&pacer.lock);
-    for (i = 0; i < count; i++)
-        for (j = 0; j < 8; j++)
-            if (pacer.interp_cbs[j].cb && pacer.interp_cbs[j].cb == (void *)buffers[i])
-            {
-                if (pacer.interp_cbs[j].frame > frame) frame = pacer.interp_cbs[j].frame;
-                pacer.interp_cbs[j].cb = NULL;
-                __atomic_sub_fetch(&pacer.interp_cbs_used, 1, __ATOMIC_RELAXED);
-            }
-    pthread_mutex_unlock(&pacer.lock);
-    if (!frame || ![queue respondsToSelector:@selector(signalEvent:value:)]) return;
-
-    /* the event's values in the order they are signalled on the queue */
-    pthread_mutex_lock(&lock);
-    if (!listener)
-        listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:
-                    dispatch_queue_create("winemac interpolation done", DISPATCH_QUEUE_SERIAL)];
-    if (!(event = objc_getAssociatedObject(queue, &event_key)))
-    {
-        event = [[queue device] newSharedEvent];
-        objc_setAssociatedObject(queue, &event_key, event, OBJC_ASSOCIATION_RETAIN);
-        [event release];
-    }
-    ((void (*)(id, SEL, id, uint64_t))objc_msgSend)(queue, @selector(signalEvent:value:), event, ++value);
-    [event notifyListener:listener atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
-        pacer_interp_done(frame, host_seconds());
-    }];
-    pthread_mutex_unlock(&lock);
-}
-
 static void present_hook_method(Class cls, Method m)
 {
     unsigned int i;
@@ -1191,42 +988,6 @@ static void present_hook_method(Class cls, Method m)
             depth--;
         }));
     }
-    /* WINEMAC_PACE_DRAIN: MetalFX's frame interpolators (present_hook) and
-       the Metal 4 queues their command buffers are committed to */
-    else if (!strcmp(name, "encodeToCommandBuffer:"))
-    {
-        void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id cb) {
-            static __thread int depth;
-            depth++;
-            orig(obj, sel, cb);
-            depth--;
-            if (!depth && cb) pacer_interpolating(cb);
-        }));
-    }
-    else if (!strcmp(name, "commit:count:options:"))
-    {
-        void (*orig)(id, SEL, const id *, NSUInteger, id) =
-            (void (*)(id, SEL, const id *, NSUInteger, id))method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, const id *buffers, NSUInteger count, id options) {
-            static __thread int depth;
-            depth++;
-            orig(obj, sel, buffers, count, options);
-            depth--;
-            if (!depth) pacer_interp_committed(obj, buffers, count);
-        }));
-    }
-    else if (!strcmp(name, "commit:count:"))
-    {
-        void (*orig)(id, SEL, const id *, NSUInteger) = (void (*)(id, SEL, const id *, NSUInteger))method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, const id *buffers, NSUInteger count) {
-            static __thread int depth;
-            depth++;
-            orig(obj, sel, buffers, count);
-            depth--;
-            if (!depth) pacer_interp_committed(obj, buffers, count);
-        }));
-    }
     else if (!present_log.level)
         return;
     else if (!strcmp(name, "present"))
@@ -1259,11 +1020,8 @@ static void present_hook(void)
 {
     static const char *sels[] = { "present", "presentAtTime:", "presentAfterMinimumDuration:", "presentDrawable:",
                                   "presentDrawable:atTime:", "presentDrawable:afterMinimumDuration:",
-                                  "signalDrawable:", "waitForDrawable:",
-                                  /* WINEMAC_PACE_DRAIN only: */
-                                  "encodeToCommandBuffer:", "commit:count:", "commit:count:options:" };
-    static const unsigned int queue_sels = 3;
-    unsigned int count, i, j, k, methods, nsels;
+                                  "signalDrawable:", "waitForDrawable:" };
+    unsigned int count, i, j, k, methods;
     Class *classes;
 
     if (present_log.level < 0)
@@ -1273,23 +1031,18 @@ static void present_hook(void)
     }
     if ((!present_log.level && !pacer_enabled()) || present_log.scans >= 10 || present_log.frames++ % 240) return;
     present_log.scans++;
-    nsels = sizeof(sels) / sizeof(sels[0]);
-    if (!pacer_enabled() || !pacer.drain) nsels -= queue_sels;
     classes = objc_copyClassList(&count);
     for (i = 0; i < count; i++)
     {
         const char *name = class_getName(classes[i]);
-        BOOL interpolator = strstr(name, "FrameInterpolator") != NULL;
         Method *list;
         if (strncmp(name, "AGX", 3) && strncmp(name, "_MTL", 4) && strncmp(name, "IOGPU", 5) &&
-            strncmp(name, "CAMetal", 7) && strncmp(name, "MTL", 3) && strncmp(name, "_M4FX", 5) &&
-            strncmp(name, "_MFX", 4))
+            strncmp(name, "CAMetal", 7) && strncmp(name, "MTL", 3))
             continue;
         list = class_copyMethodList(classes[i], &methods);
         for (j = 0; j < methods; j++)
-            for (k = 0; k < nsels; k++)
-                if (!strcmp(sel_getName(method_getName(list[j])), sels[k]) &&
-                    (interpolator || strcmp(sels[k], "encodeToCommandBuffer:")))
+            for (k = 0; k < sizeof(sels) / sizeof(sels[0]); k++)
+                if (!strcmp(sel_getName(method_getName(list[j])), sels[k]))
                     present_hook_method(classes[i], list[j]);
         free(list);
     }
@@ -1486,7 +1239,7 @@ static BOOL colorspace_is_srgb(CGColorSpaceRef cs)
     {
         /* WINEMAC_PACE_FPS: the frame's id, before the event below lets the next frame start
            (a game's fullscreen window is on the main display) */
-        uint64_t pace_frame = 0, pace_id = pacer_enabled() ? pacer_frame_presenting(&pace_frame) : 0;
+        uint64_t pace_id = pacer_enabled() ? pacer_frame_presenting() : 0;
 
         scaler_log_hook();
         present_hook();
@@ -1528,7 +1281,7 @@ static BOOL colorspace_is_srgb(CGColorSpaceRef cs)
             }
         }
         if (pace_id && drawable)
-            [drawable addPresentedHandler:^(id<MTLDrawable> shown) { pacer_presented(pace_id, pace_frame, shown.presentedTime); }];
+            [drawable addPresentedHandler:^(id<MTLDrawable> shown) { pacer_presented(pace_id, shown.presentedTime); }];
         return drawable;
     }
 
