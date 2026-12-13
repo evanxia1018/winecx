@@ -838,6 +838,25 @@ static BOOL is_unix_console_handle( HANDLE handle )
 
 
 /***********************************************************************
+ *           same_path_chars
+ *
+ * Whether the first len characters of two paths are the same (case-insensitive,
+ * '/' and '\' alike).
+ */
+static BOOL same_path_chars( const char *a, const char *b, size_t len )
+{
+    size_t i;
+
+    for (i = 0; i < len; i++)
+    {
+        char ca = a[i] == '/' ? '\\' : a[i], cb = b[i] == '/' ? '\\' : b[i];
+        if (tolower( (unsigned char)ca ) != tolower( (unsigned char)cb )) return FALSE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           exe_in_list
  *
  * Whether the exe at path is in a comma-separated list (case-insensitive). An
@@ -847,7 +866,7 @@ static BOOL is_unix_console_handle( HANDLE handle )
  */
 static BOOL exe_in_list( const char *list, const char *path )
 {
-    size_t path_len = strlen( path ), len, i;
+    size_t path_len = strlen( path ), len;
     const char *p, *end, *tail;
 
     for (p = list; p && *p; p = end ? end + 1 : NULL)
@@ -857,14 +876,63 @@ static BOOL exe_in_list( const char *list, const char *path )
         if (!len || len > path_len) continue;
         tail = path + path_len - len;
         if (tail > path && tail[-1] != '\\' && tail[-1] != '/') continue;
-        for (i = 0; i < len; i++)
-        {
-            char a = tail[i] == '/' ? '\\' : tail[i], b = p[i] == '/' ? '\\' : p[i];
-            if (tolower( (unsigned char)a ) != tolower( (unsigned char)b )) break;
-        }
-        if (i == len) return TRUE;
+        if (same_path_chars( tail, p, len )) return TRUE;
     }
     return FALSE;
+}
+
+
+/***********************************************************************
+ *           path_has_part
+ *
+ * Whether the path contains, anywhere, one of the parts in a comma-separated
+ * list (case-insensitive, '/' and '\' alike), e.g. "/steamapps/common/".
+ */
+static BOOL path_has_part( const char *list, const char *path )
+{
+    size_t path_len = strlen( path ), len, i;
+    const char *p, *end;
+
+    for (p = list; p && *p; p = end ? end + 1 : NULL)
+    {
+        end = strchr( p, ',' );
+        len = (end ? end : p + strlen( p )) - p;
+        if (!len || len > path_len) continue;
+        for (i = 0; i + len <= path_len; i++)
+            if (same_path_chars( path + i, p, len )) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           remove_path_entry
+ *
+ * A colon-separated list of folders without its entries that are dir, or NULL
+ * when none is left.
+ */
+static char *remove_path_entry( const char *list, const char *dir )
+{
+    char *ret, *copy, *entry, *save;
+    size_t len = 0;
+
+    if (!list || !(copy = strdup( list ))) return NULL;
+    if (!(ret = malloc( strlen( list ) + 1 )))
+    {
+        free( copy );
+        return NULL;
+    }
+    for (entry = strtok_r( copy, ":", &save ); entry; entry = strtok_r( NULL, ":", &save ))
+    {
+        if (!strcmp( entry, dir )) continue;
+        if (len) ret[len++] = ':';
+        strcpy( ret + len, entry );
+        len += strlen( entry );
+    }
+    free( copy );
+    if (len) return ret;
+    free( ret );
+    return NULL;
 }
 
 
@@ -988,8 +1056,9 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 }
             }
 
-            /* Per-image environment, chosen by exe name or path end (exe_in_list),
-               because some settings only take effect if present at startup. */
+            /* Per-image environment, chosen by exe name or path end (exe_in_list), or by
+               a part of the path (path_has_part), because some settings only take effect
+               if present at startup. */
             {
                 const char *path = image_path_name_a ? image_path_name_a : "", *name = path, *p;
                 const char *d3dmetal_dir = getenv( "WINE_D3DMETAL_DIR" );
@@ -1003,32 +1072,55 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 if (getenv( "MTL_HUD_ENABLED" ) && exe_in_list( getenv( "WINE_METAL_HUD_EXCLUDE" ), path ))
                     unsetenv( "MTL_HUD_ENABLED" );
 
-                /* WINE_D3DMETAL_EXES: run these with Apple's D3DMetal (Direct3D 12) from
-                   WINE_D3DMETAL_DIR, whose DLLs are then found before Wine's own. Other
-                   processes keep the default d3d11/dxgi (e.g. DXMT). They also get their
-                   own Metal shader cache, in the folder D3DMetal picks for it (see
+                /* D3DMetal: some exes run with Apple's D3DMetal from WINE_D3DMETAL_DIR, whose
+                   DLLs (d3d12, d3d11, dxgi...) are then found before Wine's own:
+                   - WINE_D3DMETAL_EXES: these exes (see exe_in_list);
+                   - WINE_D3DMETAL_PATHS: every exe whose path contains one of these parts (see
+                     path_has_part), e.g. "/steamapps/common/" for the games of every Steam
+                     library;
+                   - WINE_D3DMETAL_EXCLUDE: never these exes, even when listed or in such a path.
+                     They also drop the D3DMetal settings that a parent on D3DMetal passed on
+                     (e.g. a launcher in the game's folder), which other processes keep.
+                   Other processes keep the default d3d11/dxgi (e.g. DXMT). Those on D3DMetal also
+                   get their own Metal shader cache, in the folder D3DMetal picks for it (see
                    set_metal_shader_cache_path), under WINE_D3DMETAL_CACHE_ROOT when set (see
                    set_d3dmetal_cache_root); other processes don't inherit one. */
                 unsetenv( "WINE_METAL_SHADER_CACHE" );
-                if (d3dmetal_dir && *d3dmetal_dir && exe_in_list( getenv( "WINE_D3DMETAL_EXES" ), path ))
+                if (d3dmetal_dir && *d3dmetal_dir)
                 {
-                    const char *prepend = getenv( "WINEDLLPATH_PREPEND" ), *root = getenv( "WINE_D3DMETAL_CACHE_ROOT" );
-                    char *value;
+                    char *rest = remove_path_entry( getenv( "WINEDLLPATH_PREPEND" ), d3dmetal_dir );
 
-                    if (!root) root = "";
-                    if (asprintf( &value, "%s%s%s", d3dmetal_dir, prepend ? ":" : "", prepend ? prepend : "" ) >= 0)
-                        setenv( "WINEDLLPATH_PREPEND", value, 1 );
-                    if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
-                        setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
-                    if (asprintf( &value, "%s%sd3dm/%s/shaders.cache/", root,
-                                  *root && root[strlen( root ) - 1] != '/' ? "/" : "", name ) >= 0)
-                        setenv( "WINE_METAL_SHADER_CACHE", value, 1 );
-                    /* as CrossOver sets it for its D3DMetal bottles: win32u then reports hardware
-                       GPU scheduling (CW HACK 24905), without which NVIDIA Streamline drops DLSS
-                       frame generation (sl.dlss_g.dll), which D3DMetal runs on MetalFX frame
-                       interpolation. A value set already stays; WINE_EXE_ENV below can still
-                       change it. */
-                    setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "d3dmetal", 0 );
+                    if (exe_in_list( getenv( "WINE_D3DMETAL_EXCLUDE" ), path ))
+                    {
+                        if (rest) setenv( "WINEDLLPATH_PREPEND", rest, 1 );
+                        else unsetenv( "WINEDLLPATH_PREPEND" );
+                        unsetenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH" );
+                        if ((p = getenv( "CX_ACTIVE_GRAPHICS_BACKEND" )) && !strcmp( p, "d3dmetal" ))
+                            unsetenv( "CX_ACTIVE_GRAPHICS_BACKEND" );
+                    }
+                    else if (exe_in_list( getenv( "WINE_D3DMETAL_EXES" ), path ) ||
+                             path_has_part( getenv( "WINE_D3DMETAL_PATHS" ), path ))
+                    {
+                        const char *root = getenv( "WINE_D3DMETAL_CACHE_ROOT" );
+                        char *value;
+
+                        if (!root) root = "";
+                        /* first, and once: a parent on D3DMetal may have passed it on */
+                        if (asprintf( &value, "%s%s%s", d3dmetal_dir, rest ? ":" : "", rest ? rest : "" ) >= 0)
+                            setenv( "WINEDLLPATH_PREPEND", value, 1 );
+                        if (asprintf( &value, "%s/external/libd3dshared.dylib", d3dmetal_dir ) >= 0)
+                            setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", value, 1 );
+                        if (asprintf( &value, "%s%sd3dm/%s/shaders.cache/", root,
+                                      *root && root[strlen( root ) - 1] != '/' ? "/" : "", name ) >= 0)
+                            setenv( "WINE_METAL_SHADER_CACHE", value, 1 );
+                        /* as CrossOver sets it for its D3DMetal bottles: win32u then reports hardware
+                           GPU scheduling (CW HACK 24905), without which NVIDIA Streamline drops DLSS
+                           frame generation (sl.dlss_g.dll), which D3DMetal runs on MetalFX frame
+                           interpolation. A value set already stays; WINE_EXE_ENV below can still
+                           change it. */
+                        setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "d3dmetal", 0 );
+                    }
+                    free( rest );
                 }
 
                 /* WINE_EXE_ENV: more variables for some exes only, as
