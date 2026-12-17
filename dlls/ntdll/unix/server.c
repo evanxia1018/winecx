@@ -65,7 +65,9 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <libproc.h>
 #include <spawn.h>
+#include <sys/event.h>
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
 #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
 #endif
@@ -1599,6 +1601,77 @@ void process_exit_wrapper( int status )
 }
 
 
+#ifdef __APPLE__
+/* runs without a TEB, so it must not call into Wine, not even for debug output */
+static void *server_watchdog_thread( void *arg )
+{
+    int kq = (int)(INT_PTR)arg;
+    struct kevent ev;
+    int ret;
+
+    do ret = kevent( kq, NULL, 0, &ev, 1, NULL );
+    while (!ret || (ret == -1 && errno == EINTR));
+    if (ret == 1 && ev.filter == EVFILT_PROC && (ev.fflags & NOTE_EXIT)) _exit( 1 );
+    return NULL;
+}
+
+/***********************************************************************
+ *           start_server_watchdog
+ *
+ * Exit when the wineserver does. Threads blocked in a wait, on their wait pipe or
+ * their msync slot, never notice that the server is gone, so without this the
+ * process lingers until it is killed (WineHQ bug 57608).
+ */
+static void start_server_watchdog(void)
+{
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    socklen_t len = sizeof(pid_t);
+    const char *name;
+    pthread_attr_t attr;
+    pthread_t thread;
+    sigset_t all, old;
+    struct kevent ev;
+    pid_t pid;
+    int kq, ret;
+
+    /* the peer is the server: it has just sent us our first request fd on this socket */
+    if (getsockopt( fd_socket, SOL_LOCAL, LOCAL_PEERPID, &pid, &len ) == -1) return;
+    /* watching any other process could kill us for nothing, so make sure */
+    if (proc_pidpath( pid, path, sizeof(path) ) <= 0) return;
+    name = strrchr( path, '/' ) ? strrchr( path, '/' ) + 1 : path;
+    if (strncmp( name, "wineserver", strlen( "wineserver" ) ))
+    {
+        WARN( "socket peer %d is %s, not watching it\n", pid, debugstr_a(path) );
+        return;
+    }
+
+    if ((kq = kqueue()) == -1) return;
+    fcntl( kq, F_SETFD, FD_CLOEXEC );
+    EV_SET( &ev, pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL );
+    if (kevent( kq, &ev, 1, NULL, 0, NULL ) == -1)
+    {
+        close( kq );
+        return;
+    }
+
+    /* no signal may be delivered to a thread without a TEB */
+    sigfillset( &all );
+    pthread_sigmask( SIG_SETMASK, &all, &old );
+    pthread_attr_init( &attr );
+    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+    ret = pthread_create( &thread, &attr, server_watchdog_thread, (void *)(INT_PTR)kq );
+    pthread_attr_destroy( &attr );
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+    if (ret)
+    {
+        close( kq );
+        return;
+    }
+    TRACE( "watching wineserver pid %d\n", pid );
+}
+#endif
+
+
 /***********************************************************************
  *           server_init_process
  *
@@ -1666,6 +1739,9 @@ void server_init_process( struct thread_data *data )
 #if defined(__linux__) && defined(HAVE_PRCTL)
     /* work around Ubuntu's ptrace breakage */
     if (server_pid != -1) prctl( 0x59616d61 /* PR_SET_PTRACER */, server_pid );
+#endif
+#ifdef __APPLE__
+    start_server_watchdog();
 #endif
 
     /* ignore SIGPIPE so that we get an EPIPE error instead  */
