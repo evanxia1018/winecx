@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 #include <poll.h>
@@ -1715,6 +1716,20 @@ static int init_thread( struct thread *thread, int reply_fd, int wait_fd )
     return 0;
 }
 
+/* A client started with server tracing (WINEDEBUG=+server) raises the server's debug level for the rest of its life.
+ * With the server's stderr on /dev/null, as for a server started from an app (Windows Steam's), nobody sees that
+ * trace, yet every request then pays for formatting it: Steam's pipe IPC took 1.7 times as long. */
+static int stderr_is_null(void)
+{
+    static int is_null = -1;
+    struct stat st, null_st;
+
+    if (is_null == -1)
+        is_null = !fstat( 2, &st ) && !stat( "/dev/null", &null_st ) &&
+                  S_ISCHR( st.st_mode ) && st.st_rdev == null_st.st_rdev;
+    return is_null;
+}
+
 /* initialize the first thread of a new process */
 DECL_HANDLER(init_first_thread)
 {
@@ -1734,7 +1749,7 @@ DECL_HANDLER(init_first_thread)
 
     set_thread_base_priority( current, current->base_priority );
 
-    debug_level = max( debug_level, req->debug_level );
+    if (!stderr_is_null()) debug_level = max( debug_level, req->debug_level );
 
     reply->pid          = get_process_id( process );
     reply->tid          = get_thread_id( current );
