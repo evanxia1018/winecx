@@ -5795,7 +5795,9 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
         status = virtual_locked_server_call( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
-        if (wait_handle && status != STATUS_PENDING)
+        /* a final status that isn't an error but no wait handle: the server has completed the I/O in the
+         * request (async_handoff_sync()), the IOSB still has to be filled */
+        if ((wait_handle || !NT_ERROR( status )) && status != STATUS_PENDING)
             set_sync_iosb( io, status, wine_server_reply_size( reply ), options );
     }
     SERVER_END_REQ;
@@ -5830,7 +5832,9 @@ static unsigned int server_write_file( HANDLE handle, HANDLE event, PIO_APC_ROUT
         status = wine_server_call( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
-        if (wait_handle && status != STATUS_PENDING)
+        /* a final status that isn't an error but no wait handle: the server has completed the I/O in the
+         * request (async_handoff_sync()), the IOSB still has to be filled */
+        if ((wait_handle || !NT_ERROR( status )) && status != STATUS_PENDING)
             set_sync_iosb( io, status, reply->size, options );
     }
     SERVER_END_REQ;
@@ -5868,7 +5872,9 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
         status = virtual_locked_server_call( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
-        if (wait_handle && status != STATUS_PENDING)
+        /* a final status that isn't an error but no wait handle: the server has completed the I/O in the
+         * request (async_handoff_sync()), the IOSB still has to be filled */
+        if ((wait_handle || !NT_ERROR( status )) && status != STATUS_PENDING)
             set_sync_iosb( io, status, wine_server_reply_size( reply ), options );
     }
     SERVER_END_REQ;

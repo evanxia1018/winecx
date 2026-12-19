@@ -464,6 +464,28 @@ obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_
     return async->wait_handle;
 }
 
+/* async_handoff() for the read, write and ioctl requests, whose client fills the IOSB itself when it gets a final
+ * status that isn't an error but no wait handle (server_read_file(), server_write_file() and server_ioctl_file()).
+ * An async that completes in the request is otherwise completed when the client waits on the wait handle, once it
+ * has filled the IOSB: its event, APC or completion port must not see the IOSB before. On a synchronous handle
+ * without any of them nothing can, so complete it here and spare the client that wait, a second request. */
+obj_handle_t async_handoff_sync( struct async *async, data_size_t *result )
+{
+    obj_handle_t handle = async_handoff( async, result, 0 );
+    unsigned int status = async->iosb->status;
+
+    if (!handle || !async->signaled || async->unknown_status || !async->direct_result) return handle;
+    if (status == STATUS_PENDING || NT_ERROR( status )) return handle;
+    if (!async->blocking || async->event || async->data.apc || async->completion) return handle;
+
+    async_set_result( &async->obj, status, async->iosb->result );
+    async->direct_result = 0;
+    close_handle( async->thread->process, async->wait_handle );
+    async->wait_handle = 0;
+    set_error( status );
+    return 0;
+}
+
 /* complete a request-based async with a pre-allocated buffer */
 void async_request_complete( struct async *async, unsigned int status, data_size_t result,
                              data_size_t out_size, void *out_data )

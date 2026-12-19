@@ -3073,7 +3073,7 @@ DECL_HANDLER(read)
     {
         if (fd->fd_ops->read) fd->fd_ops->read( fd, async, req->pos );
         else set_error( STATUS_OBJECT_TYPE_MISMATCH );
-        reply->wait = async_handoff( async, NULL, 0 );
+        reply->wait = async_handoff_sync( async, NULL );
         reply->options = fd->options;
         release_object( async );
     }
@@ -3092,7 +3092,7 @@ DECL_HANDLER(write)
     {
         if (fd->fd_ops->write) fd->fd_ops->write( fd, async, req->pos );
         else set_error( STATUS_OBJECT_TYPE_MISMATCH );
-        reply->wait = async_handoff( async, &reply->size, 0 );
+        reply->wait = async_handoff_sync( async, &reply->size );
         reply->options = fd->options;
         release_object( async );
     }
@@ -3112,7 +3112,7 @@ DECL_HANDLER(ioctl)
     {
         if (fd->fd_ops->ioctl) fd->fd_ops->ioctl( fd, req->code, async );
         else set_error( STATUS_OBJECT_TYPE_MISMATCH );
-        reply->wait = async_handoff( async, NULL, 0 );
+        reply->wait = async_handoff_sync( async, NULL );
         reply->options = fd->options;
         release_object( async );
     }

@@ -7186,6 +7186,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1814
+#define SERVER_PROTOCOL_VERSION 1815
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
