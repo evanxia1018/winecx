@@ -26,6 +26,15 @@
 
 #include "config.h"
 
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <math.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "macdrv.h"
@@ -33,6 +42,371 @@
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv_d3dmtl);
+
+
+/* WINEMAC_D3D12_TIMESTAMPS=RATE[@SECS[/RATE@SECS...]] (a trial, stage 1; not for play): Direct3D 12
+ * timestamp queries for D3DMetal, which has none (EndQuery and ResolveQueryData of a timestamp only
+ * log "Unsupported", GetTimestampFrequency says 60 Hz), so Unreal Engine's dynamic resolution never
+ * sees the GPU's time. This stage only answers whether a game's dynamic resolution reacts once
+ * timestamps come back, so the values are synthetic: a timestamp is the time it was recorded, on a
+ * clock that runs RATE times as fast as real time (the rates taking turns, SECS seconds each, from
+ * the first timestamp). Unreal records a frame's begin and end timestamps a frame apart, so at rate
+ * 2 a 22 ms frame looks 44 ms long to it, at 0.25 5.5 ms. D3DMetal's method tables (its exported
+ * <class>_GetVTable: the table the objects it makes get) are patched in place: its command queue's
+ * GetTimestampFrequency (10 MHz, QueryPerformanceFrequency's) and GetClockCalibration, and both its
+ * graphics command lists' EndQuery and ResolveQueryData for timestamps. ResolveQueryData writes the
+ * values into the destination buffer right away (Map / Unmap): a game reads them only once the
+ * command list has run. The methods are called straight from the game's code, with Windows'
+ * calling convention. D3DMetal.framework is opened privately by D3DMetal's own libraries
+ * (dlsym(RTLD_DEFAULT) doesn't see it), when Direct3D 12 makes its first device: patched as soon
+ * as it is loaded (a dyld image callback, set up when winemac starts in the process), so before
+ * a game has a queue to ask for the frequency (Unreal asks once, early), and again when D3DMetal
+ * makes a swap chain's Metal device (macdrv_create_metal_device), if it put a table back.
+ * WINEMAC_D3D12_TIMESTAMPS_LOG=1 prints, every 2 s, the rate, the calls, and the mean difference of
+ * the timestamp pairs resolved together (Unreal's frame time). */
+#define TS_FREQ 10000000ull
+#define TS_QUERY_TYPE_TIMESTAMP 2
+enum { TS_QUEUE_FREQUENCY = 16, TS_QUEUE_CALIBRATION = 17, TS_LIST_END_QUERY = 53, TS_LIST_RESOLVE = 54,
+       TS_RESOURCE_MAP = 8, TS_RESOURCE_UNMAP = 9 };
+
+/* in a Unix library WINAPI is the Unix calling convention */
+#define TS_ABI __attribute__((ms_abi))
+
+struct ts_range { SIZE_T begin, end; };
+typedef void (TS_ABI *ts_end_query_fn)(void *, void *, UINT, UINT);
+typedef void (TS_ABI *ts_resolve_fn)(void *, void *, UINT, UINT, UINT, void *, UINT64);
+typedef HRESULT (TS_ABI *ts_map_fn)(void *, UINT, const struct ts_range *, void **);
+typedef void (TS_ABI *ts_unmap_fn)(void *, UINT, const struct ts_range *);
+
+static struct
+{
+    pthread_mutex_t lock;
+    int enabled, log;
+    double rate[8], secs[8];
+    unsigned int phases;
+    double start, last, fake;           /* real s at the first timestamp and the latest; the fake clock, s */
+    struct { void **vtbl; void *orig[2]; } tables[8];   /* the tables patched, with the originals */
+    unsigned int ntables;
+    struct { void *heap; UINT64 *values; UINT size; } heaps[64];
+    unsigned int nheaps, next_heap;
+    double log_time, log_pair;
+    unsigned int log_frequency, log_end, log_resolve, log_values, log_pairs, log_map_failed;
+} ts = { PTHREAD_MUTEX_INITIALIZER };
+
+static pthread_once_t ts_once = PTHREAD_ONCE_INIT;
+
+static void ts_init(void)
+{
+    const char *s = getenv("WINEMAC_D3D12_TIMESTAMPS");
+    char *end;
+
+    while (s && *s && ts.phases < 8)
+    {
+        double rate = strtod(s, &end), secs = 0;
+        if (end == s || !(rate > 0 && rate <= 100)) break;
+        s = end;
+        if (*s == '@')
+        {
+            secs = strtod(s + 1, &end);
+            s = end;
+        }
+        ts.rate[ts.phases] = rate;
+        ts.secs[ts.phases++] = secs > 0 ? secs : 1e9;
+        if (*s != '/') break;
+        s++;
+    }
+    ts.enabled = ts.phases > 0;
+    s = getenv("WINEMAC_D3D12_TIMESTAMPS_LOG");
+    ts.log = ts.enabled && s && atoi(s) == 1;
+}
+
+static BOOL ts_enabled(void)
+{
+    pthread_once(&ts_once, ts_init);
+    return ts.enabled;
+}
+
+/* mach_continuous_time, as Wine's QueryPerformanceCounter */
+static double ts_seconds(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_continuous_time() * tb.numer / tb.denom / 1e9;
+}
+
+/* lock held: the phase now, from the first timestamp */
+static unsigned int ts_phase(double now)
+{
+    double period = 0, t;
+    unsigned int i;
+
+    for (i = 0; i < ts.phases; i++) period += ts.secs[i];
+    t = fmod(now - ts.start, period);
+    for (i = 0; i + 1 < ts.phases && t >= ts.secs[i]; i++) t -= ts.secs[i];
+    return i;
+}
+
+/* lock held: the fake clock now, in ticks of TS_FREQ (never 0) */
+static UINT64 ts_ticks(void)
+{
+    double now = ts_seconds();
+
+    if (!ts.start) ts.start = ts.last = now;
+    ts.fake += (now - ts.last) * ts.rate[ts_phase(now)];
+    ts.last = now;
+    return (UINT64)(ts.fake * TS_FREQ) + TS_FREQ;
+}
+
+/* lock held */
+static void ts_log(void)
+{
+    double now = ts_seconds();
+
+    if (!ts.log || now - ts.log_time < 2) return;
+    if (ts.log_time)
+        fprintf(stderr, "winemac d3d12 timestamps: %.3f rate %.2f, %u frequency asks, %u EndQuery, "
+                "%u ResolveQueryData (%u values), %u pairs mean %.2f ms, %u Map failures\n", now * 1000,
+                ts.start ? ts.rate[ts_phase(now)] : 0, ts.log_frequency, ts.log_end, ts.log_resolve,
+                ts.log_values, ts.log_pairs, ts.log_pairs ? ts.log_pair * 1000 / ts.log_pairs : 0,
+                ts.log_map_failed);
+    ts.log_time = now;
+    ts.log_pair = 0;
+    ts.log_frequency = ts.log_end = ts.log_resolve = ts.log_values = ts.log_pairs = ts.log_map_failed = 0;
+}
+
+/* lock held: where query index of heap keeps its value, NULL if nowhere (and not grow) */
+static UINT64 *ts_slot(void *heap, UINT index, BOOL grow)
+{
+    unsigned int i;
+
+    for (i = 0; i < ts.nheaps; i++) if (ts.heaps[i].heap == heap) break;
+    if (i == ts.nheaps)
+    {
+        if (!grow) return NULL;
+        if (ts.nheaps < 64) i = ts.nheaps++;
+        else
+        {
+            i = ts.next_heap++ % 64;
+            free(ts.heaps[i].values);
+            ts.heaps[i].values = NULL;
+            ts.heaps[i].size = 0;
+        }
+        ts.heaps[i].heap = heap;
+    }
+    if (index >= ts.heaps[i].size)
+    {
+        UINT size = max(max(index + 1, ts.heaps[i].size * 2), 64);
+        UINT64 *values;
+
+        if (!grow || index >= (1u << 20) || !(values = realloc(ts.heaps[i].values, size * sizeof(*values))))
+            return NULL;
+        memset(values + ts.heaps[i].size, 0, (size - ts.heaps[i].size) * sizeof(*values));
+        ts.heaps[i].values = values;
+        ts.heaps[i].size = size;
+    }
+    return &ts.heaps[i].values[index];
+}
+
+/* the original of a patched slot (0 or 1) of obj's table */
+static void *ts_original(void *obj, unsigned int which)
+{
+    void **vtbl = *(void ***)obj;
+    unsigned int i, n = __atomic_load_n(&ts.ntables, __ATOMIC_ACQUIRE);
+
+    for (i = 0; i < n; i++) if (ts.tables[i].vtbl == vtbl) return ts.tables[i].orig[which];
+    return NULL;
+}
+
+static HRESULT TS_ABI ts_GetTimestampFrequency(void *queue, UINT64 *frequency)
+{
+    if (!frequency) return E_INVALIDARG;
+    *frequency = TS_FREQ;
+    pthread_mutex_lock(&ts.lock);
+    ts.log_frequency++;
+    pthread_mutex_unlock(&ts.lock);
+    return S_OK;
+}
+
+static HRESULT TS_ABI ts_GetClockCalibration(void *queue, UINT64 *gpu, UINT64 *cpu)
+{
+    if (!gpu || !cpu) return E_INVALIDARG;
+    pthread_mutex_lock(&ts.lock);
+    *gpu = ts_ticks();
+    *cpu = (UINT64)(ts_seconds() * 1e7);
+    pthread_mutex_unlock(&ts.lock);
+    return S_OK;
+}
+
+static void TS_ABI ts_EndQuery(void *list, void *heap, UINT type, UINT index)
+{
+    UINT64 *slot;
+
+    if (type != TS_QUERY_TYPE_TIMESTAMP)
+    {
+        ts_end_query_fn orig = ts_original(list, 0);
+        if (orig) orig(list, heap, type, index);
+        return;
+    }
+    pthread_mutex_lock(&ts.lock);
+    if ((slot = ts_slot(heap, index, TRUE))) *slot = ts_ticks();
+    ts.log_end++;
+    ts_log();
+    pthread_mutex_unlock(&ts.lock);
+}
+
+static void TS_ABI ts_ResolveQueryData(void *list, void *heap, UINT type, UINT start, UINT count,
+                                       void *dest, UINT64 offset)
+{
+    struct ts_range none = { 0, 0 }, written = { offset, offset + count * sizeof(UINT64) };
+    UINT64 *values, *slot;
+    void **resource_vtbl, *data = NULL;
+    UINT i;
+
+    if (type != TS_QUERY_TYPE_TIMESTAMP)
+    {
+        ts_resolve_fn orig = ts_original(list, 1);
+        if (orig) orig(list, heap, type, start, count, dest, offset);
+        return;
+    }
+    if (!dest || !count) return;
+    resource_vtbl = *(void ***)dest;
+    if (FAILED(((ts_map_fn)resource_vtbl[TS_RESOURCE_MAP])(dest, 0, &none, &data)) || !data)
+    {
+        pthread_mutex_lock(&ts.lock);
+        ts.log_map_failed++;
+        pthread_mutex_unlock(&ts.lock);
+        return;
+    }
+    values = (UINT64 *)((char *)data + offset);
+    pthread_mutex_lock(&ts.lock);
+    for (i = 0; i < count; i++) values[i] = (slot = ts_slot(heap, start + i, FALSE)) ? *slot : 0;
+    if (count == 2 && values[1] > values[0])
+    {
+        ts.log_pair += (double)(values[1] - values[0]) / TS_FREQ;
+        ts.log_pairs++;
+    }
+    ts.log_resolve++;
+    ts.log_values += count;
+    pthread_mutex_unlock(&ts.lock);
+    ((ts_unmap_fn)resource_vtbl[TS_RESOURCE_UNMAP])(dest, 0, &written);
+}
+
+/* the table holding addr..addr+len writable (D3DMetal keeps its tables in writable data) */
+static BOOL ts_writable(void *addr, size_t len)
+{
+    mach_vm_address_t address = (mach_vm_address_t)addr;
+    mach_vm_size_t size;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object;
+    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(getpagesize() - 1);
+
+    if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                       &count, &object))
+        return FALSE;
+    if (info.protection & VM_PROT_WRITE) return TRUE;
+    return !mprotect((void *)page, (uintptr_t)addr + len - page, (info.protection & (PROT_READ | PROT_EXEC)) | PROT_WRITE);
+}
+
+/* lock held: slots a and b of D3DMetal class name's table get the hooks */
+static void *ts_handle;          /* D3DMetal.framework's */
+
+static BOOL ts_is_d3dmetal(const char *name)
+{
+    static const char tail[] = "D3DMetal.framework/Versions/A/D3DMetal";
+    size_t len = name ? strlen(name) : 0;
+
+    return len >= sizeof(tail) - 1 && !strcmp(name + len - (sizeof(tail) - 1), tail);
+}
+
+/* D3DMetal.framework, loaded in the process (privately: not found by dlsym(RTLD_DEFAULT)), or NULL */
+static void *ts_d3dmetal(void)
+{
+    uint32_t i, n;
+
+    if (ts_handle) return ts_handle;
+    for (i = 0, n = _dyld_image_count(); i < n; i++)
+        if (ts_is_d3dmetal(_dyld_get_image_name(i)))
+            return ts_handle = dlopen(_dyld_get_image_name(i), RTLD_LAZY | RTLD_NOLOAD);
+    return NULL;
+}
+
+static void ts_patch_class(const char *name, unsigned int a, void *hook_a, unsigned int b, void *hook_b)
+{
+    char symbol[96];
+    void **(*get)(void);
+    UINT (*size)(void);
+    void **vtbl;
+    unsigned int i;
+
+    void *d3dmetal = ts_d3dmetal();
+
+    if (!d3dmetal) return;
+    snprintf(symbol, sizeof(symbol), "%s_GetVTable", name);
+    if (!(get = dlsym(d3dmetal, symbol)) || !(vtbl = get()))
+    {
+        if (ts.log) fprintf(stderr, "winemac d3d12 timestamps: %s: %s\n", symbol, get ? "no table yet" : "not found");
+        return;
+    }
+    snprintf(symbol, sizeof(symbol), "%s_GetVTableSize", name);
+    if ((size = dlsym(d3dmetal, symbol)) && size() <= max(a, b))
+    {
+        if (ts.log) fprintf(stderr, "winemac d3d12 timestamps: %s's table has only %u entries\n", name, size());
+        return;
+    }
+    if (vtbl[a] == hook_a) return;
+    /* a table patched before and put back (D3DMetal setting its tables up again): patched again */
+    for (i = 0; i < ts.ntables; i++) if (ts.tables[i].vtbl == vtbl) break;
+    if (i == ARRAY_SIZE(ts.tables)) return;
+    if (!ts_writable(&vtbl[min(a, b)], (max(a, b) - min(a, b) + 1) * sizeof(void *)))
+    {
+        fprintf(stderr, "winemac d3d12 timestamps: %s's table %p is read-only\n", name, vtbl);
+        return;
+    }
+    ts.tables[i].vtbl = vtbl;
+    ts.tables[i].orig[0] = vtbl[a];
+    ts.tables[i].orig[1] = vtbl[b];
+    if (i == ts.ntables) __atomic_store_n(&ts.ntables, ts.ntables + 1, __ATOMIC_RELEASE);
+    vtbl[a] = hook_a;
+    vtbl[b] = hook_b;
+    if (ts.log)
+    {
+        Dl_info info;
+        fprintf(stderr, "winemac d3d12 timestamps: %s's table %p (%s) patched, slots %u and %u\n", name, vtbl,
+                dladdr(vtbl, &info) && info.dli_sname ? info.dli_sname : "?", a, b);
+    }
+}
+
+static void ts_patch(void)
+{
+    if (!ts_enabled()) return;
+    pthread_mutex_lock(&ts.lock);
+    ts_patch_class("D3D12CommandQueue", TS_QUEUE_FREQUENCY, ts_GetTimestampFrequency,
+                   TS_QUEUE_CALIBRATION, ts_GetClockCalibration);
+    ts_patch_class("D3D12GraphicsCommandListMPL", TS_LIST_END_QUERY, ts_EndQuery, TS_LIST_RESOLVE, ts_ResolveQueryData);
+    ts_patch_class("D3D12GraphicsCommandListMTL", TS_LIST_END_QUERY, ts_EndQuery, TS_LIST_RESOLVE, ts_ResolveQueryData);
+    pthread_mutex_unlock(&ts.lock);
+}
+
+/* An image was loaded (bound, its initializers not run yet): D3DMetal.framework is patched right away, before
+   it makes a device (D3DMetal's Direct3D 12 opens it then; a game asks a queue for the frequency once, early) */
+static void ts_image_added(const struct mach_header *header, intptr_t slide)
+{
+    Dl_info info;
+
+    if (ts_handle || !dladdr(header, &info) || !ts_is_d3dmetal(info.dli_fname)) return;
+    ts_handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (ts.log) fprintf(stderr, "winemac d3d12 timestamps: %s loaded\n", info.dli_fname);
+    ts_patch();
+}
+
+/* winemac starts in a process: patched now if D3DMetal is loaded, else once it is */
+void macdrv_d3d12_timestamps_init(void)
+{
+    if (!ts_enabled()) return;
+    ts_patch();
+    _dyld_register_func_for_add_image(ts_image_added);
+}
 
 typedef LONG LSTATUS;
 
@@ -177,6 +551,7 @@ static macdrv_window my_macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_scree
 static macdrv_metal_device my_macdrv_create_metal_device(void)
 {
     TRACE("macdrv_create_metal_device\n");
+    ts_patch();  /* WINEMAC_D3D12_TIMESTAMPS */
     return macdrv_create_metal_device();
 }
 

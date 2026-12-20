@@ -128,6 +128,7 @@ extern const char* debugstr_cf(CFTypeRef t);
 
 extern CGRect macdrv_get_desktop_rect(void);
 extern void macdrv_reset_device_metrics(void);
+extern void macdrv_d3d12_timestamps_init(void);
 
 
 /**************************************************************************

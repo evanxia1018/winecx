@@ -544,6 +544,7 @@ static NTSTATUS macdrv_init(void *arg)
 
     init_user_driver();
     macdrv_metal_archive_init();
+    macdrv_d3d12_timestamps_init();
     return STATUS_SUCCESS;
 }
 
