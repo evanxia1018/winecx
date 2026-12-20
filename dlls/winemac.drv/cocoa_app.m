@@ -129,7 +129,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
 @implementation WineApplicationController
 
-    @synthesize keyboardType, lastFlagsChanged;
+    @synthesize keyboardType, lastFlagsChanged, lastDisplayReconfigurationTime;
     @synthesize displaysTemporarilyUncapturedForDialog, temporarilyIgnoreResignEventsForDialog;
     @synthesize applicationIcon;
     @synthesize cursorFrames, cursorTimer, cursor;
@@ -1053,7 +1053,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
 
         if (ret)
+        {
+            lastDisplayReconfigurationTime = [[NSProcessInfo processInfo] systemUptime];
             [self adjustWindowLevels];
+        }
 
         return ret;
     }
@@ -2458,6 +2461,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         NSDictionary *userInfo;
 
+        lastDisplayReconfigurationTime = [[NSProcessInfo processInfo] systemUptime];
         primaryScreenHeightValid = FALSE;
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];

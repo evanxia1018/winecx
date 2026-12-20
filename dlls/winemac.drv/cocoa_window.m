@@ -1839,6 +1839,8 @@ static inline BOOL stage_manager_enabled(void)
             WineApplicationController* controller = [WineApplicationController sharedController];
 
             fullscreen = nowFullscreen;
+            if (fullscreen)
+                coveredScreenTime = [[NSProcessInfo processInfo] systemUptime];
             if ([self isVisible] && [self isOnActiveSpace])
                 [controller updateFullscreenWindows];
 
@@ -1878,6 +1880,20 @@ static inline BOOL stage_manager_enabled(void)
         if (![NSApp isActive])
         {
             [self performSelector:@selector(scheduleAutoFullScreen) withObject:nil afterDelay:0.5];
+            return;
+        }
+        /* Not until the window has covered the screen, and the displays have kept their
+           mode, for a moment: a game switches the display mode right after its window
+           covers the screen (The Witcher 3: half a second later), and a switch during the
+           transition leaves the window off by the change in the screen's height, with
+           Windows told a frame that no longer covers it, so it drops out of full screen. */
+        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        NSTimeInterval settled = MAX(coveredScreenTime,
+                                     [[WineApplicationController sharedController] lastDisplayReconfigurationTime]) + 1.0;
+        if (now < settled)
+        {
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scheduleAutoFullScreen) object:nil];
+            [self performSelector:@selector(scheduleAutoFullScreen) withObject:nil afterDelay:settled - now];
             return;
         }
 

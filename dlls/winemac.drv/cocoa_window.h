@@ -75,6 +75,7 @@
     BOOL autoFullScreenExiting;
     BOOL autoFullScreenDeclined;
     BOOL autoFullScreenHasExitRect;
+    NSTimeInterval coveredScreenTime;
     NSUInteger autoFullScreenStyle;
     NSRect autoFullScreenExitRect;
 

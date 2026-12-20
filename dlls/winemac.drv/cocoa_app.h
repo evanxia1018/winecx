@@ -77,6 +77,7 @@ enum {
     NSMutableDictionary* originalDisplayModes;
     NSMutableDictionary* latentDisplayModes;
     BOOL displaysCapturedForFullscreen;
+    NSTimeInterval lastDisplayReconfigurationTime;
     BOOL displaysTemporarilyUncapturedForDialog;
     BOOL temporarilyIgnoreResignEventsForDialog;
 
@@ -109,6 +110,7 @@ enum {
 @property (nonatomic) CGEventSourceKeyboardType keyboardType;
 @property (readonly, copy, nonatomic) NSEvent* lastFlagsChanged;
 @property (readonly, nonatomic) BOOL areDisplaysCaptured;
+@property (readonly, nonatomic) NSTimeInterval lastDisplayReconfigurationTime;
 @property (readonly, nonatomic) BOOL displaysTemporarilyUncapturedForDialog;
 @property (readonly, nonatomic) BOOL temporarilyIgnoreResignEventsForDialog;
 @property (nonatomic, copy) NSString *explicitAppUserModelID;  /* CW Hack 22310 */
