@@ -91,6 +91,7 @@ static struct
     unsigned int nheaps, next_heap;
     double log_time, log_pair;
     unsigned int log_frequency, log_end, log_resolve, log_values, log_pairs, log_map_failed;
+    unsigned int frequency_asks, calibrations;  /* in all */
 } ts = { PTHREAD_MUTEX_INITIALIZER };
 
 static pthread_once_t ts_once = PTHREAD_ONCE_INIT;
@@ -223,6 +224,9 @@ static HRESULT TS_ABI ts_GetTimestampFrequency(void *queue, UINT64 *frequency)
     *frequency = TS_FREQ;
     pthread_mutex_lock(&ts.lock);
     ts.log_frequency++;
+    /* the first: a game may ask only once, at its start */
+    if (ts.log && !ts.frequency_asks++)
+        fprintf(stderr, "winemac d3d12 timestamps: %.3f GetTimestampFrequency asked: %llu Hz\n", ts_seconds() * 1000, TS_FREQ);
     pthread_mutex_unlock(&ts.lock);
     return S_OK;
 }
@@ -233,6 +237,9 @@ static HRESULT TS_ABI ts_GetClockCalibration(void *queue, UINT64 *gpu, UINT64 *c
     pthread_mutex_lock(&ts.lock);
     *gpu = ts_ticks();
     *cpu = (UINT64)(ts_seconds() * 1e7);
+    if (ts.log && !ts.calibrations++)
+        fprintf(stderr, "winemac d3d12 timestamps: %.3f GetClockCalibration asked: gpu %llu, cpu %llu\n",
+                ts_seconds() * 1000, (unsigned long long)*gpu, (unsigned long long)*cpu);
     pthread_mutex_unlock(&ts.lock);
     return S_OK;
 }
