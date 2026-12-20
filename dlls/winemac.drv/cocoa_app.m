@@ -2779,7 +2779,8 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
 {
     __block int ret;
 
-    OnMainThread(^{
+    /* called with win32u's display lock held */
+    OnMainThreadWithoutQueries(^{
         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
     });
 
@@ -2798,7 +2799,8 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
  */
 int macdrv_restore_desktop_display_mode(void)
 {
-    OnMainThread(^{
+    /* called with win32u's display lock held */
+    OnMainThreadWithoutQueries(^{
         WineApplicationController* controller = [WineApplicationController sharedController];
         [controller restoreDesktopDisplayMode];
     });

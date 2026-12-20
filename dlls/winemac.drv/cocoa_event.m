@@ -484,17 +484,13 @@ static const OSType WineHotKeySignature = 'Wine';
     }
 
 
-/***********************************************************************
- *              OnMainThread
- *
- * Run a block on the main thread synchronously.
- */
-void OnMainThread(dispatch_block_t block)
+/* Run a block on the main thread synchronously; with serve_queries, handle this thread's queries meanwhile. */
+static void run_on_main_thread(dispatch_block_t block, BOOL serve_queries)
 {
 @autoreleasepool
 {
     NSMutableDictionary* threadDict = [[NSThread currentThread] threadDictionary];
-    WineEventQueue* queue = threadDict[WineEventQueueThreadDictionaryKey];
+    WineEventQueue* queue = serve_queries ? threadDict[WineEventQueueThreadDictionaryKey] : nil;
     dispatch_semaphore_t semaphore = NULL;
     __block BOOL finished;
 
@@ -543,6 +539,36 @@ void OnMainThread(dispatch_block_t block)
         dispatch_release(semaphore);
     }
 }
+}
+
+/***********************************************************************
+ *              OnMainThread
+ *
+ * Run a block on the main thread synchronously.  Meanwhile, the queries
+ * the main thread sends to this thread are handled, so that it doesn't
+ * wait for their timeouts.
+ */
+void OnMainThread(dispatch_block_t block)
+{
+    run_on_main_thread(block, YES);
+}
+
+/***********************************************************************
+ *              OnMainThreadWithoutQueries
+ *
+ * Run a block on the main thread synchronously, without handling this
+ * thread's queries meanwhile: the main thread's wait for them times out
+ * instead (0.1 to 0.5 s for a window's).  For a caller holding a lock
+ * that a query handler may take: win32u holds its display lock while
+ * the driver changes the display mode, and a query handled meanwhile
+ * deadlocked the thread on itself (QUERY_RESIZE_START, sent when the
+ * change resized its window in macOS's full screen, asks for the system
+ * metrics, which take the display lock: The Witcher 3 froze at startup
+ * in 8 of 8 starts while it became the active app at once, 2026-12-20).
+ */
+void OnMainThreadWithoutQueries(dispatch_block_t block)
+{
+    run_on_main_thread(block, NO);
 }
 
 
