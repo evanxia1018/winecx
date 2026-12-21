@@ -76,6 +76,7 @@ enum {
 
     NSMutableDictionary* originalDisplayModes;
     NSMutableDictionary* latentDisplayModes;
+    NSMutableDictionary* borrowedDisplayModes;
     BOOL displaysCapturedForFullscreen;
     NSTimeInterval lastDisplayReconfigurationTime;
     BOOL displaysTemporarilyUncapturedForDialog;

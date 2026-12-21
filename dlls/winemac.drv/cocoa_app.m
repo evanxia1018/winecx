@@ -192,11 +192,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             originalDisplayModes = [[NSMutableDictionary alloc] init];
             latentDisplayModes = [[NSMutableDictionary alloc] init];
+            borrowedDisplayModes = [[NSMutableDictionary alloc] init];
 
             windowsBeingDragged = [[NSMutableSet alloc] init];
 
             if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
-                !keyWindows || !originalDisplayModes || !latentDisplayModes)
+                !keyWindows || !originalDisplayModes || !latentDisplayModes || !borrowedDisplayModes)
             {
                 [self release];
                 return nil;
@@ -221,6 +222,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [clipCursorHandler release];
         [cursorTimer release];
         [cursorFrames release];
+        [borrowedDisplayModes release];
         [latentDisplayModes release];
         [originalDisplayModes release];
         [keyWindows release];
@@ -927,6 +929,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     // See macdrv_restore_desktop_display_mode().
     - (void) restoreDesktopDisplayMode
     {
+        [borrowedDisplayModes removeAllObjects];
         if (![originalDisplayModes count] && ![latentDisplayModes count])
             return;
 
@@ -941,7 +944,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         BOOL ret = FALSE;
         NSNumber* displayIDKey = [NSNumber numberWithUnsignedInt:displayID];
-        CGDisplayModeRef originalMode;
+        CGDisplayModeRef originalMode, borrowedMode;
+
+        /* this process wants another mode than the one it borrowed: it no longer needs that one */
+        borrowedMode = (CGDisplayModeRef)borrowedDisplayModes[displayIDKey][0];
+        if (borrowedMode && ![self mode:mode matchesMode:borrowedMode])
+            [borrowedDisplayModes removeObjectForKey:displayIDKey];
 
         originalMode = (CGDisplayModeRef)originalDisplayModes[displayIDKey];
 
@@ -1059,6 +1067,29 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
 
         return ret;
+    }
+
+    /* GameResolution found the display already on the game's mode, which another process of the game (its
+       launcher) switched to. macOS undoes a process's mode change when that process exits, also while the game
+       still runs, putting the desktop's mode back; this process then switches back to the game's mode itself
+       (-cgDisplay:wasReconfiguredWithFlags:). It can't take the change over beforehand: asking for the mode the
+       display already has doesn't make macOS keep it when the other process exits (two processes asking for
+       1920x1200, 2026-12-20). */
+    - (void) borrowMode:(CGDisplayModeRef)mode desktopMode:(CGDisplayModeRef)desktopMode
+             forDisplay:(CGDirectDisplayID)displayID
+    {
+        NSNumber* displayIDKey = [NSNumber numberWithUnsignedInt:displayID];
+        CGDisplayModeRef currentMode;
+
+        if (originalDisplayModes[displayIDKey])
+            return;
+        currentMode = CGDisplayCopyDisplayMode(displayID);
+        if (currentMode && [self mode:currentMode matchesMode:mode])
+            borrowedDisplayModes[displayIDKey] = @[(id)mode, (id)desktopMode];
+        else if (currentMode && [self mode:currentMode matchesMode:desktopMode])
+            [self setMode:mode forDisplay:displayID]; /* undone in the meantime */
+        if (currentMode)
+            CGDisplayModeRelease(currentMode);
     }
 
     - (BOOL) areDisplaysCaptured
@@ -2478,6 +2509,25 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [NSNotificationCenter.defaultCenter postNotificationName:WineDisplayConfigurationChangedNotification
                                                           object:NSApp
                                                         userInfo:userInfo];
+
+        /* macOS undid the mode this process borrowed (-borrowMode:desktopMode:forDisplay:), putting the desktop's
+           back: switch back to it, now as this process's own change. Another mode (set by the user, or the
+           display gone) is left alone. */
+        NSArray* borrowed = borrowedDisplayModes[@(display)];
+        if (borrowed)
+        {
+            CGDisplayModeRef currentMode = CGDisplayCopyDisplayMode(display);
+
+            if (currentMode && [self mode:currentMode matchesMode:(CGDisplayModeRef)borrowed[1]])
+            {
+                [borrowed retain];
+                [borrowedDisplayModes removeObjectForKey:@(display)];
+                [self setMode:(CGDisplayModeRef)borrowed[0] forDisplay:display];
+                [borrowed release];
+            }
+            if (currentMode)
+                CGDisplayModeRelease(currentMode);
+        }
     }
 
     static void DisplayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo)
@@ -2789,6 +2839,22 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
     });
 
     return ret;
+}
+
+/***********************************************************************
+ *              macdrv_borrow_display_mode
+ *
+ * GameResolution found the display on the game's mode, switched by another
+ * process of the game: switch back to it from this one when macOS undoes it.
+ */
+void macdrv_borrow_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef display_mode,
+                                CGDisplayModeRef desktop_mode)
+{
+    /* called with win32u's display lock held */
+    OnMainThreadWithoutQueries(^{
+        [[WineApplicationController sharedController] borrowMode:display_mode desktopMode:desktop_mode
+                                                      forDisplay:displayID];
+    });
 }
 
 /***********************************************************************

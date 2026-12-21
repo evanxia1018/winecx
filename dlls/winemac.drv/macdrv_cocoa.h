@@ -275,6 +275,8 @@ struct macdrv_monitor
 };
 
 extern int macdrv_set_display_mode(CGDirectDisplayID id, CGDisplayModeRef display_mode);
+extern void macdrv_borrow_display_mode(CGDirectDisplayID id, CGDisplayModeRef display_mode,
+                                       CGDisplayModeRef desktop_mode);
 extern int macdrv_restore_desktop_display_mode(void);
 extern int macdrv_get_gpus(struct macdrv_gpu** gpus, int* count);
 extern void macdrv_free_gpus(struct macdrv_gpu* gpus);

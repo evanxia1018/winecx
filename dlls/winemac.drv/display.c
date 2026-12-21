@@ -1175,6 +1175,43 @@ static BOOL is_steam_game_process(void)
  * a scaled 4K picture instead of the game's own 1080p). macdrv_ChangeDisplaySettings()
  * keeps the mode when the game asks for that size. The switch is made with
  * CGDisplaySetDisplayMode, so macOS reverts it when the game exits. */
+/* GameResolution found the display on the game's mode already. Unless that is the desktop's own mode, another
+ * process of this game switched it, and macOS undoes the switch when that process exits: under the running game
+ * when it is the game's launcher (The Witcher 3's REDprelauncher starts the game and exits 2 s later; in 1 of 4
+ * starts on 2026-12-20 the game had looked already and was left drawing 1920x1200 on the 1512x982 desktop).
+ * winemac then switches back from this process when the display is back on the desktop's mode
+ * (macdrv_borrow_display_mode()). */
+static void borrow_game_resolution(CGDirectDisplayID display, CGDisplayModeRef current)
+{
+    struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display);
+    CGDisplayModeRef desktop_mode;
+    CFDictionaryRef options;
+    CFArrayRef modes = NULL;
+    CFIndex i;
+
+    if (desc && !display_mode_matches_descriptor(current, desc))
+    {
+        options = CFDictionaryCreate(NULL, (const void**)&kCGDisplayShowDuplicateLowResolutionModes,
+                                     (const void**)&kCFBooleanTrue, 1, &kCFTypeDictionaryKeyCallBacks,
+                                     &kCFTypeDictionaryValueCallBacks);
+        modes = CGDisplayCopyAllDisplayModes(display, options);
+        if (options) CFRelease(options);
+    }
+    for (i = 0; modes && i < CFArrayGetCount(modes); i++)
+    {
+        desktop_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!display_mode_matches_descriptor(desktop_mode, desc))
+            continue;
+        TRACE("%zux%zu, set by another process of this game\n", CGDisplayModeGetWidth(current),
+              CGDisplayModeGetHeight(current));
+        macdrv_borrow_display_mode(display, current, desktop_mode);
+        game_display_mode = CGDisplayModeRetain(current);
+        break;
+    }
+    if (modes) CFRelease(modes);
+    free_display_mode_descriptor(desc);
+}
+
 static void switch_to_game_resolution(void)
 {
     static LONG checked;
@@ -1194,6 +1231,7 @@ static void switch_to_game_resolution(void)
         CGDisplayModeGetPixelWidth(current) == game_resolution_width &&
         CGDisplayModeGetPixelHeight(current) == CGDisplayModeGetHeight(current))
     {
+        borrow_game_resolution(display, current);
         CGDisplayModeRelease(current);
         return;
     }
