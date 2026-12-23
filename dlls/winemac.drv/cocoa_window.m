@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <signal.h>
 
 #import "cocoa_window.h"
 
@@ -116,16 +117,19 @@ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
  * screen keeps it on its fixed refresh (WWDC21 "Optimize for variable refresh rate
  * displays": the app has to be in full screen mode). The window gets a title bar and
  * resizing for that, as a borderless one in full screen keeps covering the notch of a
- * MacBook's display and is still composited at the fixed refresh. */
+ * MacBook's display and is still composited at the fixed refresh. SIGINFO turns it off
+ * for the rest of the process and takes the process's windows out of macOS's full
+ * screen (-leaveAutoFullScreen). */
+static int native_fullscreen = -1;
+
 static BOOL native_fullscreen_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0)
+    if (native_fullscreen < 0)
     {
         const char *value = getenv("WINEMAC_NATIVE_FULLSCREEN");
-        enabled = value && value[0] == '1';
+        native_fullscreen = value && value[0] == '1';
     }
-    return enabled;
+    return native_fullscreen;
 }
 
 
@@ -1871,7 +1875,8 @@ static inline BOOL stage_manager_enabled(void)
     {
         NSUInteger style = [self styleMask];
 
-        if (autoFullScreen || autoFullScreenDeclined || !fullscreen || (style & NSWindowStyleMaskFullScreen) ||
+        if (!native_fullscreen_enabled() || autoFullScreen || autoFullScreenDeclined || !fullscreen ||
+            (style & NSWindowStyleMaskFullScreen) ||
             ![self isVisible] || [self isMiniaturized] || enteringFullScreen || exitingFullScreen ||
             pendingOrderOut || self.parentWindow || self.latentParentWindow || self.disabled)
             return;
@@ -1909,7 +1914,44 @@ static inline BOOL stage_manager_enabled(void)
             [self makeFirstResponder:[self contentView]];
         [self adjustFullScreenBehavior:[self collectionBehavior]];
         [self adjustFeaturesForState];
+        [[self class] listenForLeaveFullScreenSignal];
         [super toggleFullScreen:nil];
+    }
+
+    /* Out of macOS's full screen, the window kept, once SIGINFO has turned it off for the
+       process. A harness that freezes a game (SIGSTOP) and then kills it asks for this
+       first and waits for the game's full screen Space to go: the Space of a game frozen
+       and killed in it can outlive the game, a black desktop that only Mission Control or
+       a restart removes. */
+    - (void) leaveAutoFullScreen
+    {
+        /* while entering: out once in (-windowDidEnterFullScreen:) */
+        if (autoFullScreen && !enteringFullScreen)
+            [self exitAutoFullScreen];
+    }
+
+    /* SIGINFO: macOS's full screen off for the rest of the process, and every window out
+       of it (-leaveAutoFullScreen); listened for from the process's first full screen on.
+       SIGINFO is ignored by default and Wine doesn't use it; a dispatch source leaves its
+       disposition alone, and runs the handler on the main thread, not in a signal handler. */
+    + (void) listenForLeaveFullScreenSignal
+    {
+        static dispatch_source_t source;
+        static dispatch_once_t once;
+
+        dispatch_once(&once, ^{
+            source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINFO, 0, dispatch_get_main_queue());
+            if (!source) return;
+            dispatch_source_set_event_handler(source, ^{
+                native_fullscreen = 0;
+                for (NSWindow* window in [NSApp windows])
+                {
+                    if ([window isKindOfClass:[WineWindow class]])
+                        [(WineWindow*)window leaveAutoFullScreen];
+                }
+            });
+            dispatch_resume(source);
+        });
     }
 
     - (void) exitAutoFullScreen
@@ -3003,7 +3045,7 @@ static inline BOOL stage_manager_enabled(void)
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
         if (pendingOrderOut)
             [self doOrderOut];
-        else if (autoFullScreen && autoFullScreenHasExitRect)
+        else if (autoFullScreen && (autoFullScreenHasExitRect || !native_fullscreen_enabled()))
             [self exitAutoFullScreen];
         else if (autoFullScreen)
             [self windowDidResize:nil skipSizeMove:TRUE];
