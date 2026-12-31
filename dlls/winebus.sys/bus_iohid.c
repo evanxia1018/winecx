@@ -25,6 +25,8 @@
 
 #include <stdarg.h>
 #include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #define DWORD UInt32
@@ -56,6 +58,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/usb/IOUSBLib.h>
+#include <dispatch/dispatch.h>
 #undef ULONG
 #undef E_INVALIDARG
 #undef E_OUTOFMEMORY
@@ -522,6 +525,214 @@ NTSTATUS iohid_bus_stop(void *args)
     return STATUS_SUCCESS;
 }
 
+/* Rumble for USB Xbox One and Series controllers.
+ *
+ * SDL uses GCController for them, whose haptics report success but send the controller nothing (macOS 15 to 27,
+ * https://github.com/libsdl-org/SDL/issues/16720). Apple's driver passes output report 1 on to the controller as
+ * it is, so the GIP Direct Motor Command ([MS-GIPUSB]) gets there that way. If that ever changes, the report
+ * fails and there is no rumble, as without this.
+ *
+ * IOHIDDeviceSetReport returns when the USB transfer is done, up to 5 ms later, or after 1 s if the controller
+ * doesn't answer. It runs on a queue of its own to keep that away from the threads that handle input.
+ */
+
+#define GIP_REPORT_SIZE 13
+#define GIP_INTERVAL_NS (10 * NSEC_PER_MSEC) /* between commands, as in SDL */
+
+struct gip_rumble
+{
+    struct list entry;
+    io_service_t service;
+    dispatch_queue_t queue;
+
+    /* only used on the queue */
+    IOHIDDeviceRef device;
+    dispatch_source_t timer;
+    uint64_t last_time;
+    BOOL running;
+
+    pthread_mutex_t cs; /* protects the members below */
+    BOOL queued;        /* gip_rumble_send will read the next two */
+    BYTE levels[4];     /* left trigger, right trigger, rumble, buzz, in percent */
+    BYTE duration;      /* in 10 ms units, 0 to stop */
+    IOReturn status;    /* of the last report */
+};
+
+static pthread_mutex_t gip_rumble_cs = PTHREAD_MUTEX_INITIALIZER;
+static struct list gip_rumble_list = LIST_INIT(gip_rumble_list);
+
+static IOReturn gip_rumble_open(struct gip_rumble *rumble)
+{
+    IOHIDDeviceRef device;
+    IOReturn ret;
+
+    if (rumble->device) return kIOReturnSuccess;
+    if (!(device = IOHIDDeviceCreate(kCFAllocatorDefault, rumble->service))) return kIOReturnNoDevice;
+    if ((ret = IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone))) CFRelease(device);
+    else rumble->device = device;
+    return ret;
+}
+
+static void gip_rumble_send(void *context)
+{
+    /* the third byte is a sequence number, the controller ignores a repeated one unless it is 0 */
+    BYTE duration, packet[GIP_REPORT_SIZE] = {0x09, 0x00, 0x00, 0x09, 0x00, 0x0f};
+    struct gip_rumble *rumble = context;
+    uint64_t elapsed;
+    IOReturn ret;
+
+    elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - rumble->last_time;
+    if (elapsed < GIP_INTERVAL_NS) usleep((GIP_INTERVAL_NS - elapsed) / NSEC_PER_USEC);
+
+    pthread_mutex_lock(&rumble->cs);
+    memcpy(packet + 6, rumble->levels, sizeof(rumble->levels));
+    duration = rumble->duration;
+    rumble->queued = FALSE;
+    pthread_mutex_unlock(&rumble->cs);
+
+    if (!duration && !rumble->running) return;
+    /* the last byte, the repeat count, is 0: the motors stop by themselves after this time, even without Wine */
+    packet[10] = duration ? duration : 0xff;
+
+    if (!(ret = gip_rumble_open(rumble)) &&
+        !(ret = IOHIDDeviceSetReport(rumble->device, kIOHIDReportTypeOutput, 1, packet, sizeof(packet))))
+    {
+        rumble->running = duration != 0;
+        dispatch_source_set_timer(rumble->timer, duration ? dispatch_time(DISPATCH_TIME_NOW, duration * 10 * NSEC_PER_MSEC)
+                                  : DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
+    }
+    rumble->last_time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    pthread_mutex_lock(&rumble->cs);
+    rumble->status = ret;
+    pthread_mutex_unlock(&rumble->cs);
+}
+
+/* the motors should have stopped by themselves now, make sure of it */
+static void gip_rumble_timeout(void *context)
+{
+    struct gip_rumble *rumble = context;
+    BOOL queued;
+
+    pthread_mutex_lock(&rumble->cs);
+    if (!(queued = rumble->queued))
+    {
+        memset(rumble->levels, 0, sizeof(rumble->levels));
+        rumble->duration = 0;
+    }
+    pthread_mutex_unlock(&rumble->cs);
+
+    if (!queued) gip_rumble_send(rumble);
+}
+
+static void gip_rumble_close(void *context)
+{
+    struct gip_rumble *rumble = context;
+
+    dispatch_source_cancel(rumble->timer);
+    if (!rumble->device) return;
+    IOHIDDeviceClose(rumble->device, kIOHIDOptionsTypeNone);
+    CFRelease(rumble->device);
+}
+
+/* SDL doesn't tell which HID device its controller is, so this only works, and otherwise returns NULL, when there
+ * is exactly one USB Xbox controller that isn't taken yet. */
+struct gip_rumble *gip_rumble_create(void)
+{
+    CFMutableDictionaryRef match, props;
+    struct gip_rumble *rumble = NULL, *other;
+    io_service_t service, found = 0;
+    dispatch_queue_attr_t attr;
+    io_iterator_t iterator;
+    UINT size, count = 0;
+    BOOL used;
+
+    props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                      &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(props, CFSTR("CFBundleIdentifier"), CFSTR("com.apple.gamecontroller.driver.XboxGamepad"));
+    CFDictionarySetValue(props, CFSTR(kIOHIDTransportKey), CFSTR(kIOHIDTransportUSBValue));
+    match = IOServiceMatching(kIOHIDDeviceKey);
+    CFDictionarySetValue(match, CFSTR(kIOPropertyMatchKey), props);
+    CFRelease(props);
+    if (IOServiceGetMatchingServices(0, match, &iterator)) return NULL;
+
+    pthread_mutex_lock(&gip_rumble_cs);
+
+    while ((service = IOIteratorNext(iterator)))
+    {
+        used = FALSE;
+        LIST_FOR_EACH_ENTRY(other, &gip_rumble_list, struct gip_rumble, entry)
+            if ((used = IOObjectIsEqualTo(other->service, service))) break;
+        if (used || count++) IOObjectRelease(service);
+        else found = service;
+    }
+    IOObjectRelease(iterator);
+
+    /* the driver has other reports for Xbox 360 controllers */
+    if (count == 1 && get_ioregistry_number_value(found, CFSTR(kIOHIDMaxOutputReportSizeKey), &size) &&
+        size == GIP_REPORT_SIZE && (rumble = calloc(1, sizeof(*rumble))))
+    {
+        attr = dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL,
+                                                                   DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        rumble->service = found;
+        rumble->queue = dispatch_queue_create("winebus.gip_rumble", attr);
+        rumble->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rumble->queue);
+        dispatch_set_context(rumble->timer, rumble);
+        dispatch_source_set_event_handler_f(rumble->timer, gip_rumble_timeout);
+        dispatch_source_set_timer(rumble->timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_resume(rumble->timer);
+        pthread_mutex_init(&rumble->cs, NULL);
+        list_add_tail(&gip_rumble_list, &rumble->entry);
+    }
+    else if (found) IOObjectRelease(found);
+
+    pthread_mutex_unlock(&gip_rumble_cs);
+
+    TRACE("%u USB Xbox controllers, rumble %p\n", count, rumble);
+    return rumble;
+}
+
+/* doesn't wait for the controller; of the calls made while it is busy with a command, only the last one is sent */
+void gip_rumble_set(struct gip_rumble *rumble, UINT duration_ms, USHORT rumble_intensity, USHORT buzz_intensity,
+                    USHORT left_intensity, USHORT right_intensity)
+{
+    IOReturn status;
+    BOOL queued;
+
+    pthread_mutex_lock(&rumble->cs);
+    rumble->levels[0] = left_intensity / 655;
+    rumble->levels[1] = right_intensity / 655;
+    rumble->levels[2] = rumble_intensity / 655;
+    rumble->levels[3] = buzz_intensity / 655;
+    if (!rumble_intensity && !buzz_intensity && !left_intensity && !right_intensity) rumble->duration = 0;
+    else if (!duration_ms || duration_ms > 2550) rumble->duration = 0xff;
+    else rumble->duration = (duration_ms + 9) / 10;
+    status = rumble->status;
+    queued = rumble->queued;
+    rumble->queued = TRUE;
+    pthread_mutex_unlock(&rumble->cs);
+
+    if (status) WARN("rumble %p, the last report failed, error %#x\n", rumble, status);
+    if (!queued) dispatch_async_f(rumble->queue, rumble, gip_rumble_send);
+}
+
+/* waits for the queue, as winebus.so may be unloaded next */
+void gip_rumble_destroy(struct gip_rumble *rumble)
+{
+    gip_rumble_set(rumble, 0, 0, 0, 0, 0);
+    dispatch_sync_f(rumble->queue, rumble, gip_rumble_close);
+    dispatch_release(rumble->timer);
+    dispatch_release(rumble->queue);
+
+    pthread_mutex_lock(&gip_rumble_cs);
+    list_remove(&rumble->entry);
+    pthread_mutex_unlock(&gip_rumble_cs);
+
+    IOObjectRelease(rumble->service);
+    pthread_mutex_destroy(&rumble->cs);
+    free(rumble);
+}
+
 #else
 
 NTSTATUS iohid_bus_init(void *args)
@@ -540,6 +751,20 @@ NTSTATUS iohid_bus_stop(void *args)
 {
     WARN("IOHID support not compiled in!\n");
     return STATUS_NOT_IMPLEMENTED;
+}
+
+struct gip_rumble *gip_rumble_create(void)
+{
+    return NULL;
+}
+
+void gip_rumble_set(struct gip_rumble *rumble, UINT duration_ms, USHORT rumble_intensity, USHORT buzz_intensity,
+                    USHORT left_intensity, USHORT right_intensity)
+{
+}
+
+void gip_rumble_destroy(struct gip_rumble *rumble)
+{
 }
 
 #endif /* __APPLE__ */

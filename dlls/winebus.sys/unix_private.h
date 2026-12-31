@@ -234,6 +234,13 @@ extern NTSTATUS iohid_bus_init(void *);
 extern NTSTATUS iohid_bus_wait(void *);
 extern NTSTATUS iohid_bus_stop(void *);
 
+/* rumble for USB Xbox One and Series controllers on macOS, in bus_iohid.c */
+struct gip_rumble;
+extern struct gip_rumble *gip_rumble_create(void);
+extern void gip_rumble_set(struct gip_rumble *rumble, UINT duration_ms, USHORT rumble_intensity, USHORT buzz_intensity,
+                           USHORT left_intensity, USHORT right_intensity);
+extern void gip_rumble_destroy(struct gip_rumble *rumble);
+
 extern NTSTATUS xbox_bus_init(void *);
 extern NTSTATUS xbox_bus_wait(void *);
 extern NTSTATUS xbox_bus_stop(void *);

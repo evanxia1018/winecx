@@ -149,6 +149,7 @@ struct sdl_device
     int effect_state[256];
     LONG effect_flags;
     int axis_offset;
+    struct gip_rumble *gip_rumble;
 };
 
 static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
@@ -456,6 +457,7 @@ static void sdl_device_stop(struct unix_device *iface)
     pSDL_JoystickClose(impl->sdl_joystick);
     if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
     if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+    if (impl->gip_rumble) gip_rumble_destroy(impl->gip_rumble);
 
     pthread_mutex_lock(&sdl_cs);
     impl->started = FALSE;
@@ -474,7 +476,9 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
 
     if (!(impl->effect_support & EFFECT_SUPPORT_HAPTICS)) return STATUS_NOT_SUPPORTED;
 
-    if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+    if (impl->gip_rumble)
+        gip_rumble_set(impl->gip_rumble, duration_ms, rumble_intensity, buzz_intensity, left_intensity, right_intensity);
+    else if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
     {
         pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
         if (pSDL_JoystickRumbleTriggers)
@@ -511,7 +515,8 @@ static NTSTATUS sdl_device_haptics_stop(struct unix_device *iface)
 
     TRACE("iface %p.\n", iface);
 
-    if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+    if (impl->gip_rumble) gip_rumble_set(impl->gip_rumble, 0, 0, 0, 0, 0);
+    else if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
     {
         pSDL_JoystickRumble(impl->sdl_joystick, 0, 0, 0);
         if (pSDL_JoystickRumbleTriggers)
@@ -1015,6 +1020,11 @@ static void sdl_add_device(unsigned int index)
             impl->unix_device.vtbl->destroy(&impl->unix_device);
             return;
         }
+
+        /* 'm' is SDL's GCController backend. It reports USB controllers with the PIDs of the Bluetooth ones, which
+         * have SDL's HIDAPI backend instead. */
+        if (!axis_offset && desc.vid == 0x045e && pSDL_JoystickGetGUID(joystick).data[14] == 'm')
+            impl->gip_rumble = gip_rumble_create();
 
         bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
         axis_offset += (options->split_controllers ? 6 : axis_count);
